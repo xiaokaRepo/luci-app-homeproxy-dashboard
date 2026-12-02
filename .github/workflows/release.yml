@@ -1,0 +1,87 @@
+name: Build & Release OpenWrt Packages (APK & IPK)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run unit and syntax checks
+        run: node --test tests/dashboard.test.mjs
+
+  build-apk:
+    needs: test
+    runs-on: ubuntu-latest
+    container:
+      image: openwrt/sdk:armsr-armv8-main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pkg-src
+      - name: Build OpenWrt 25.12+ APK (noarch)
+        run: |
+          cd /builder
+          mkdir -p package/luci-app-homeproxy-dashboard
+          cp -a "$GITHUB_WORKSPACE/pkg-src/"* package/luci-app-homeproxy-dashboard/
+          ./scripts/feeds update luci
+          ./scripts/feeds install luci-base
+          make defconfig
+          make package/luci-app-homeproxy-dashboard/compile V=s
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find bin/packages -name 'luci-app-homeproxy-dashboard*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-apk
+          path: dist/*.apk
+
+  build-ipk:
+    needs: test
+    runs-on: ubuntu-latest
+    container:
+      image: openwrt/sdk:armsr-armv8-24.10.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pkg-src
+      - name: Build OpenWrt 24.10 IPK (all)
+        run: |
+          cd /builder
+          mkdir -p package/luci-app-homeproxy-dashboard
+          cp -a "$GITHUB_WORKSPACE/pkg-src/"* package/luci-app-homeproxy-dashboard/
+          ./scripts/feeds update luci
+          ./scripts/feeds install luci-base
+          make defconfig
+          make package/luci-app-homeproxy-dashboard/compile V=s
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find bin/packages -name 'luci-app-homeproxy-dashboard*.ipk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-ipk
+          path: dist/*.ipk
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-apk, build-ipk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/openwrt-apk/*.apk
+            artifacts/openwrt-ipk/*.ipk
+          generate_release_notes: true

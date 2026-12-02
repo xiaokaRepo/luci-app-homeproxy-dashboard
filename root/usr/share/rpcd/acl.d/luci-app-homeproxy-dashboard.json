@@ -1,0 +1,39 @@
+{
+	"luci-app-homeproxy-dashboard": {
+		"description": "Grant access to HomeProxy Traffic & Routing Dashboard",
+		"read": {
+			"ubus": {
+				"luci.hp_dashboard": [
+					"get_snapshot",
+					"get_connections",
+					"get_orchestration",
+					"get_settings",
+					"test_delay"
+				],
+				"system": [
+					"board",
+					"info"
+				]
+			},
+			"uci": [
+				"hp_dashboard",
+				"homeproxy"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.hp_dashboard": [
+					"close_connection",
+					"hot_switch",
+					"apply_orchestration",
+					"save_settings",
+					"toggle_clash_api"
+				]
+			},
+			"uci": [
+				"hp_dashboard",
+				"homeproxy"
+			]
+		}
+	}
+}

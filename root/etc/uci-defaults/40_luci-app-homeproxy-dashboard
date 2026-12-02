@@ -1,0 +1,19 @@
+#!/bin/sh
+
+# Initialize random local Clash API secret if empty
+if [ -f /etc/config/hp_dashboard ]; then
+	cur_secret="$(uci -q get hp_dashboard.clash.secret)"
+	if [ -z "$cur_secret" ]; then
+		new_secret="$(head -c 16 /dev/urandom | hexdump -ve '1/1 "%.2x"')"
+		uci set hp_dashboard.clash.secret="$new_secret"
+		uci commit hp_dashboard
+	fi
+fi
+
+# Enable non-invasive Clash API + hot-switch hook if homeproxy is installed
+if [ -x /etc/homeproxy/scripts/enable_clash_api.sh ] && [ -f /etc/homeproxy/scripts/generate_client.uc ]; then
+	/etc/homeproxy/scripts/enable_clash_api.sh --enable >/dev/null 2>&1 || true
+fi
+
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/ 2>/dev/null || true
+exit 0

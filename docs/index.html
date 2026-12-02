@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN" data-darkmode="true">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>luci-app-homeproxy-dashboard · HomeProxy 可视化流量与路由编排仪表盘</title>
+	<meta name="description" content="OpenWrt HomeProxy 原生 LuCI 可视化流量流向与路由编排仪表盘，支持毫秒热切节点、双源实时采集、6 套主题与 luci-theme-vantage 深度适配。">
+	<style>
+		:root {
+			--bg: #eef1f4; --s1: #f8f9fa; --s2: #ffffff; --s3: #eaeef2;
+			--line: #d4d9df; --line-2: #bfc6ce;
+			--text: #14171a; --text-2: #4a515a; --text-3: #646c76;
+			--accent: #a6d608; --accent-ink: #141a00; --accent-text: #4b6600; --accent-soft: rgba(122,163,0,.14); --accent-line: #8db20f;
+			--ok: #0b7f6c; --info: #1c64c4; --purple: #7c5cff;
+			--mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+		}
+		html[data-darkmode="true"] {
+			--bg: #0d0e10; --s1: #15171a; --s2: #1b1d21; --s3: #22252a;
+			--line: #262a2f; --line-2: #353a41;
+			--text: #e8eaed; --text-2: #a9afb7; --text-3: #838a94;
+			--accent: #c8f031; --accent-ink: #141a00; --accent-text: #c8f031; --accent-soft: rgba(200,240,49,.11); --accent-line: rgba(200,240,49,.5);
+			--ok: #2dd4bf; --info: #6cb4ff; --purple: #a78bfa;
+		}
+		* { box-sizing: border-box; }
+		body { margin: 0; background: var(--bg); color: var(--text); font: 400 15px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+		a { color: var(--accent-text); text-decoration: none; }
+		a:hover { text-decoration: underline; }
+		code, pre { font-family: var(--mono); }
+		.wrap { width: min(1140px, 100% - 32px); margin-inline: auto; }
+
+		.topbar { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+		.topbar-in { display: flex; align-items: center; justify-content: space-between; min-height: 60px; gap: 14px; flex-wrap: wrap; }
+		.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; color: var(--text); }
+		.brand-mark { width: 30px; height: 30px; border-radius: 7px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; font-weight: 800; font-size: 14px; }
+		.nav { display: flex; align-items: center; gap: 16px; font-size: 14px; flex-wrap: wrap; }
+		.nav a { color: var(--text-2); }
+		.nav a:hover { color: var(--text); text-decoration: none; }
+		.theme-btn { height: 32px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line-2); background: var(--s2); color: var(--text); font-size: 12.5px; cursor: pointer; }
+
+		.hero { padding: 64px 0 42px; display: grid; grid-template-columns: 1.15fr .85fr; gap: 36px; align-items: center; }
+		.eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 4px 11px; border-radius: 999px; background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent-text); font-size: 12px; font-weight: 600; margin-bottom: 16px; }
+		.eyebrow i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+		h1 { margin: 0 0 14px; font-size: clamp(30px, 4.4vw, 44px); line-height: 1.16; letter-spacing: -.02em; }
+		h1 em { font-style: normal; color: var(--accent-text); }
+		.lead { color: var(--text-2); font-size: 16px; margin: 0 0 24px; max-width: 58ch; }
+		.cta-row { display: flex; gap: 10px; flex-wrap: wrap; }
+		.btn { display: inline-flex; align-items: center; gap: 7px; height: 42px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--s2); color: var(--text); font-weight: 600; font-size: 14px; text-decoration: none; }
+		.btn:hover { background: var(--s3); text-decoration: none; }
+		.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+		.btn-primary:hover { filter: brightness(1.06); background: var(--accent); }
+
+		.preview-card { background: var(--s1); border: 1px solid var(--line); border-radius: 14px; padding: 18px; box-shadow: 0 20px 50px rgba(0,0,0,.22); }
+		.preview-hd { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-3); padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px; font-family: var(--mono); }
+		.mini-flow { display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: center; }
+		.mini-col { display: flex; flex-direction: column; gap: 8px; }
+		.mini-box { padding: 9px 11px; border-radius: 8px; background: var(--s2); border: 1px solid var(--line); font-size: 12px; }
+		.mini-box strong { display: block; font-size: 12.5px; }
+		.mini-box span { color: var(--text-3); font-family: var(--mono); font-size: 11px; }
+		.mini-core { padding: 14px 12px; border-radius: 10px; background: var(--accent-soft); border: 1px solid var(--accent-line); text-align: center; }
+		.mini-core b { display: block; font-size: 13px; color: var(--accent-text); }
+		.mini-core small { font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+
+		section.sec { padding: 42px 0; border-top: 1px solid var(--line); }
+		h2 { margin: 0 0 10px; font-size: 24px; letter-spacing: -.015em; }
+		.sec-sub { margin: 0 0 24px; color: var(--text-2); max-width: 68ch; }
+		.feat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+		.card { background: var(--s1); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+		.card h3 { margin: 0 0 6px; font-size: 15.5px; }
+		.card p { margin: 0; font-size: 13.5px; color: var(--text-2); }
+		.tag { display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-text); margin-bottom: 10px; }
+
+		.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+		.tab-btn { height: 34px; padding: 0 13px; border-radius: 7px; border: 1px solid var(--line); background: var(--s2); color: var(--text-2); font-size: 13px; font-weight: 600; cursor: pointer; }
+		.tab-btn.is-active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+		.code-pane { display: none; }
+		.code-pane.is-active { display: block; }
+		pre { margin: 0; padding: 16px; border-radius: 10px; background: var(--s2); border: 1px solid var(--line); overflow-x: auto; font-size: 13px; line-height: 1.65; color: var(--text); }
+
+		.spec-table { width: 100%; border-collapse: collapse; background: var(--s1); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-size: 13.5px; }
+		.spec-table th, .spec-table td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+		.spec-table th { background: var(--s2); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-3); }
+
+		footer { border-top: 1px solid var(--line); padding: 28px 0 42px; color: var(--text-3); font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+
+		@media (max-width: 880px) {
+			.hero { grid-template-columns: 1fr; padding: 36px 0 28px; }
+			.feat-grid { grid-template-columns: 1fr; }
+		}
+	</style>
+</head>
+<body>
+	<header class="topbar">
+		<div class="wrap topbar-in">
+			<a class="brand" href="./">
+				<span class="brand-mark">HP</span>
+				<span>luci-app-homeproxy-dashboard</span>
+			</a>
+			<nav class="nav">
+				<a href="#features">核心特性</a>
+				<a href="#install">多种安装方式</a>
+				<a href="#architecture">双源架构</a>
+				<a href="./demo.html">在线演示</a>
+				<a href="https://github.com/xiaokaRepo/luci-app-homeproxy-dashboard">GitHub</a>
+				<button type="button" class="theme-btn" id="mode-toggle">◐ 亮/暗切换</button>
+			</nav>
+		</div>
+	</header>
+
+	<main class="wrap">
+		<section class="hero">
+			<div>
+				<div class="eyebrow"><i></i>OpenWrt / ImmortalWrt 24.10 · 25.12 · SNAPSHOT</div>
+				<h1>一眼看清每台设备的<em>实时数据流向</em>与路由编排</h1>
+				<p class="lead">专为 OpenWrt <b>HomeProxy</b> 打造的原生 LuCI 可视化仪表盘。融合 <code>sing-box</code> Clash API 与内核 <code>nf_conntrack</code>，支持毫秒级热切出站、设备级路由编排、6 套主题切换，并深度适配 <code>luci-theme-vantage</code>。</p>
+				<div class="cta-row">
+					<a class="btn btn-primary" href="./demo.html">▶ 打开在线交互演示</a>
+					<a class="btn" href="#install">安装到 OpenWrt</a>
+					<a class="btn" href="https://github.com/xiaokaRepo/luci-app-homeproxy-dashboard">查看源码</a>
+				</div>
+			</div>
+
+			<div class="preview-card">
+				<div class="preview-hd">
+					<span>● LIVE TRAFFIC PATH</span>
+					<span>sing-box 1.14 · Clash API + Conntrack</span>
+				</div>
+				<div class="mini-flow">
+					<div class="mini-col">
+						<div class="mini-box"><strong>MacBook Pro</strong><span>192.168.5.111 · ↓ 33.6 Mbit/s</span></div>
+						<div class="mini-box"><strong>Apple TV 4K</strong><span>192.168.5.64 · 绑定 Tokyo</span></div>
+						<div class="mini-box"><strong>Synology NAS</strong><span>192.168.5.101 · 强制直连</span></div>
+					</div>
+					<div class="mini-core">
+						<b>HomeProxy</b>
+						<small>e2e 实时分流</small>
+					</div>
+					<div class="mini-col">
+						<div class="mini-box" style="border-color:var(--accent-line)"><strong>⚡ DMIT LAX · VLESS</strong><span>138 ms · 代理通道</span></div>
+						<div class="mini-box" style="border-color:var(--ok)"><strong>直连绕行 Direct</strong><span>nft-bypass · 零延迟</span></div>
+						<div class="mini-box" style="border-color:var(--info)"><strong>Tailscale 组网</strong><span>tailscale0 · 内网穿透</span></div>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<section class="sec" id="features">
+			<h2>核心特性</h2>
+			<p class="sec-sub">零外部前端框架依赖，完整安装包体积极小，全架构通用（<code>noarch</code> / <code>all</code>），在 Phicomm N1 等 ARM 旁路由上同样流畅。</p>
+			<div class="feat-grid">
+				<article class="card">
+					<span class="tag">TRAFFIC PATH</span>
+					<h3>全设备实时数据流向图</h3>
+					<p>三段式动态流向拓扑（设备 → HomeProxy 分流通道 → 出站节点），支持悬停全链路高亮、按流量动态调节粒子流速，旁路由下同时呈现代理与直连流量。</p>
+				</article>
+				<article class="card">
+					<span class="tag">HOT SWITCH</span>
+					<h3>毫秒级无感热切节点</h3>
+					<p>自动通过可逆钩子开启仅本机 <code>127.0.0.1</code> Clash API 与 <code>selector</code> 策略组，点选节点即时切换不中断现有连接，支持批量测速与 UCI 持久化。</p>
+				</article>
+				<article class="card">
+					<span class="tag">ORCHESTRATION</span>
+					<h3>可视化路由与设备编排</h3>
+					<p>点击任意设备即可重命名、更换图标、设为「强制直连 / 游戏 UDP / 指定节点 / 阻断」；支持草稿暂存与一键重载，也支持从实时连接一键生成域名规则。</p>
+				</article>
+				<article class="card">
+					<span class="tag">VANTAGE SYNC</span>
+					<h3>深度适配 luci-theme-vantage</h3>
+					<p>原生继承 Vantage 全部 CSS Token、JetBrains Mono 字体与顶栏亮/暗开关（MutationObserver 实时同步），同时内置 6 套可切换主题与自定义强调色。</p>
+				</article>
+				<article class="card">
+					<span class="tag">CUSTOMIZE</span>
+					<h3>菜单入口与模块自由定制</h3>
+					<p>支持自定义 LuCI 菜单位置（HomeProxy 默认首屏 / 子菜单 / 状态菜单 / 双入口）、刷新间隔、速率单位、电路背景特效与模块显隐，全部存入 UCI。</p>
+				</article>
+				<article class="card">
+					<span class="tag">MOBILE FIRST</span>
+					<h3>移动端深度响应式适配</h3>
+					<p>手机端自动切换为纵向流向卡片与底部上滑编排抽屉（同时可一键切回可滚动完整画布），触控热区 ≥ 40px，完美兼容手机浏览器管理。</p>
+				</article>
+			</div>
+		</section>
+
+		<section class="sec" id="install">
+			<h2>多种方式安装</h2>
+			<p class="sec-sub">支持 <code>apk</code>（OpenWrt / ImmortalWrt 25.12+）、<code>ipk</code>（OpenWrt 24.10）、一键智能安装脚本以及源码集成编译。</p>
+			<div class="tabs" role="tablist">
+				<button type="button" class="tab-btn is-active" data-tab="script">一键安装脚本（推荐）</button>
+				<button type="button" class="tab-btn" data-tab="apk">APK 安装 (25.12+)</button>
+				<button type="button" class="tab-btn" data-tab="ipk">IPK 安装 (24.10)</button>
+				<button type="button" class="tab-btn" data-tab="build">OpenWrt SDK 源码编译</button>
+				<button type="button" class="tab-btn" data-tab="uninstall">卸载与还原</button>
+			</div>
+
+			<div class="code-pane is-active" data-pane="script">
+<pre><code># 自动识别 apk / opkg 或回退归档安装（兼容 ophub 等自定义内核固件）
+wget -O - https://raw.githubusercontent.com/xiaokaRepo/luci-app-homeproxy-dashboard/main/scripts/install.sh | sh
+
+# 大陆网络可指定 GitHub 加速前缀
+GH_PROXY=https://ghfast.top/ wget -O - https://raw.githubusercontent.com/xiaokaRepo/luci-app-homeproxy-dashboard/main/scripts/install.sh | sh</code></pre>
+			</div>
+
+			<div class="code-pane" data-pane="apk">
+<pre><code># 从 GitHub Releases 下载 luci-app-homeproxy-dashboard-*.apk 后执行
+apk add --allow-untrusted ./luci-app-homeproxy-dashboard-*.apk
+/etc/init.d/rpcd restart
+/etc/init.d/homeproxy reload</code></pre>
+			</div>
+
+			<div class="code-pane" data-pane="ipk">
+<pre><code># 从 GitHub Releases 下载 luci-app-homeproxy-dashboard_*_all.ipk 后执行
+opkg update
+opkg install ./luci-app-homeproxy-dashboard_*_all.ipk
+/etc/init.d/rpcd restart
+/etc/init.d/homeproxy reload</code></pre>
+			</div>
+
+			<div class="code-pane" data-pane="build">
+<pre><code># 加入 OpenWrt / ImmortalWrt feeds.conf.default
+src-git homeproxy_dashboard https://github.com/xiaokaRepo/luci-app-homeproxy-dashboard.git
+
+./scripts/feeds update homeproxy_dashboard
+./scripts/feeds install -a -p homeproxy_dashboard
+# make menuconfig -> LuCI -> Applications -> luci-app-homeproxy-dashboard
+make package/luci-app-homeproxy-dashboard/compile V=s</code></pre>
+			</div>
+
+			<div class="code-pane" data-pane="uninstall">
+<pre><code># 干净卸载并自动还原 /etc/homeproxy/scripts/generate_client.uc 备份
+wget -O - https://raw.githubusercontent.com/xiaokaRepo/luci-app-homeproxy-dashboard/main/scripts/uninstall.sh | sh
+
+# 如需同时清除 /etc/config/hp_dashboard 配置：
+wget -O - https://raw.githubusercontent.com/xiaokaRepo/luci-app-homeproxy-dashboard/main/scripts/uninstall.sh | sh -s -- --purge</code></pre>
+			</div>
+		</section>
+
+		<section class="sec" id="architecture">
+			<h2>安全与架构说明</h2>
+			<table class="spec-table">
+				<thead>
+					<tr><th>设计项</th><th>实现机制</th></tr>
+				</thead>
+				<tbody>
+					<tr><td><b>双源实时融合</b></td><td><code>sing-box</code> Clash API 采集精确域名/规则/节点链路；<code>/proc/net/nf_conntrack</code> + <code>ip neigh</code> + <code>tailscale</code> 补全直连绕行与内网组网流量</td></tr>
+					<tr><td><b>零端口暴露鉴权</b></td><td>Clash API 仅监听 <code>127.0.0.1:9099</code> 并自动生成随机 Secret，所有前端请求经 LuCI <code>ubus / rpcd</code> 会话代理，不对外开放端口</td></tr>
+					<tr><td><b>敏感信息脱敏</b></td><td><code>luci.hp_dashboard</code> 后端严格过滤节点密码、UUID、私钥与订阅链接，前端仅获取标签、协议类型与实时指标</td></tr>
+					<tr><td><b>非侵入可逆钩子</b></td><td>启用 Clash API 前自动备份原版 <code>generate_client.uc</code>，卸载或关闭开关时一键无损还原</td></tr>
+				</tbody>
+			</table>
+		</section>
+
+		<footer>
+			<span>luci-app-homeproxy-dashboard · GPL-3.0-or-later</span>
+			<span><a href="./demo.html">在线演示</a> · <a href="https://github.com/xiaokaRepo/luci-app-homeproxy-dashboard">GitHub</a></span>
+		</footer>
+	</main>
+
+	<script>
+		document.getElementById('mode-toggle').addEventListener('click', function() {
+			var r = document.documentElement;
+			r.setAttribute('data-darkmode', r.getAttribute('data-darkmode') === 'true' ? 'false' : 'true');
+		});
+		document.querySelectorAll('[data-tab]').forEach(function(btn) {
+			btn.addEventListener('click', function() {
+				var t = btn.getAttribute('data-tab');
+				document.querySelectorAll('[data-tab]').forEach(function(b) { b.classList.toggle('is-active', b === btn); });
+				document.querySelectorAll('[data-pane]').forEach(function(p) { p.classList.toggle('is-active', p.getAttribute('data-pane') === t); });
+			});
+		});
+	</script>
+</body>
+</html>

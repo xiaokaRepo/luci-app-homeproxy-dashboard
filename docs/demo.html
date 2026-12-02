@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN" data-darkmode="true" data-theme="dark" data-vt-backdrop="grid" data-vt-units="bits">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>在线交互演示 · luci-app-homeproxy-dashboard</title>
+	<style>
+		:root {
+			--bg: #e9ecef; --bg-rail: #f4f5f7; --s1: #f8f9fa; --s2: #ffffff; --s3: #eef0f3; --s4: #e1e4e8;
+			--line: #d6dade; --line-2: #c1c7ce; --text: #14171a; --text-2: #4a515a; --text-3: #5f666f;
+			--accent: #c8f031; --accent-ink: #151b00; --accent-text: #4b6600; --accent-soft: rgba(122,163,0,.13); --accent-line: #8db20f;
+			--ok: #0b7f6c; --warn: #9a5b00; --err: #c42b2b; --info: #1c64c4;
+			--mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+		}
+		html[data-darkmode="true"] {
+			--bg: #0d0e10; --bg-rail: #111214; --s1: #15171a; --s2: #1b1d21; --s3: #22252a; --s4: #2b2f35;
+			--line: #262a2f; --line-2: #353a41; --text: #e8eaed; --text-2: #a9afb7; --text-3: #8a9099;
+			--accent: #c8f031; --accent-ink: #141a00; --accent-text: #c8f031; --accent-soft: rgba(200,240,49,.1); --accent-line: rgba(200,240,49,.5);
+			--ok: #2dd4bf; --warn: #f5b84a; --err: #ff6b6b; --info: #6cb4ff;
+		}
+		* { box-sizing: border-box; }
+		body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; min-height: 100vh; }
+		.vt-rail { width: 56px; flex: none; background: var(--bg-rail); border-right: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; padding: 12px 0; gap: 10px; }
+		.vt-logo { width: 32px; height: 32px; border-radius: 8px; background: #16181b; border: 1px solid #353a41; display: grid; place-items: center; color: #c8f031; font-weight: 800; font-size: 13px; text-decoration: none; }
+		.vt-rail-btn { width: 36px; height: 36px; border-radius: 8px; border: 0; background: transparent; color: var(--text-3); display: grid; place-items: center; cursor: pointer; }
+		.vt-rail-btn.is-active { background: var(--accent-soft); color: var(--accent-text); }
+		.vt-shell { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+		.vt-top { height: 52px; border-bottom: 1px solid var(--line); background: var(--s1); display: flex; align-items: center; justify-content: space-between; padding: 0 20px; gap: 12px; }
+		.vt-crumbs { font-size: 13px; color: var(--text-2); display: flex; gap: 8px; align-items: center; }
+		.vt-crumbs a { color: var(--accent-text); text-decoration: none; font-weight: 600; }
+		.vt-crumbs b { color: var(--text); }
+		.vt-top-right { display: flex; align-items: center; gap: 8px; }
+		.vt-chip { font-size: 12px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--s2); color: var(--text-2); cursor: pointer; text-decoration: none; }
+		.vt-main { width: min(1420px, 100%); margin: 0 auto; padding: 14px 20px 32px; }
+		@media (max-width: 720px) { .vt-rail { display: none; } .vt-main { padding: 10px 12px 24px; } .vt-top { padding: 0 12px; } .vt-hide-m { display: none; } }
+	</style>
+</head>
+<body>
+	<aside class="vt-rail" aria-label="Vantage Mock Rail">
+		<a class="vt-logo" href="./" title="返回项目首页">HP</a>
+		<button class="vt-rail-btn is-active" title="HomeProxy Dashboard">◈</button>
+	</aside>
+	<div class="vt-shell">
+		<header class="vt-top">
+			<div class="vt-crumbs"><a href="./">← 文档首页</a><span>/</span><span>HomeProxy</span><span>/</span><b>在线交互演示 (Mock)</b></div>
+			<div class="vt-top-right">
+				<span class="vt-chip vt-hide-m">模拟设备 · Phicomm N1</span>
+				<button type="button" class="vt-chip" id="vt-mode-btn">◐ Vantage 亮/暗</button>
+			</div>
+		</header>
+		<main class="vt-main" id="app"></main>
+	</div>
+
+	<script>
+		window.__HPD_RES_BASE__ = './demo-assets/luci-static/resources';
+	</script>
+	<script src="./demo-assets/dev/mock-data.js"></script>
+	<script src="./demo-assets/dev/luci-shim.js"></script>
+	<script>
+		document.getElementById('vt-mode-btn').addEventListener('click', function() {
+			var r = document.documentElement;
+			var dark = r.getAttribute('data-darkmode') === 'true';
+			r.setAttribute('data-darkmode', dark ? 'false' : 'true');
+			r.setAttribute('data-theme', dark ? 'light' : 'dark');
+		});
+		LuciShim.loadModule('view.homeproxy.dashboard').then(async function(view) {
+			var initial = await view.load();
+			var dom = view.render(initial);
+			document.getElementById('app').appendChild(dom);
+		}).catch(function(err) {
+			document.getElementById('app').innerHTML = '<pre style="color:red">' + err.stack + '</pre>';
+		});
+	</script>
+</body>
+</html>
