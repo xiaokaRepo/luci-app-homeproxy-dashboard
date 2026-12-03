@@ -833,6 +833,8 @@ function createWorkspace(container, drawer, ctxProvider) {
 		btn.addEventListener('click', function() {
 			state.tab = btn.getAttribute('data-tab');
 			card.querySelectorAll('[data-tab]').forEach(function(b) { b.classList.toggle('is-active', b === btn); });
+			actionsEl.innerHTML = '';
+			bodyEl.innerHTML = '';
 			render();
 			if (state.tab === 'connections') loadConnections();
 		});
@@ -858,47 +860,53 @@ function createWorkspace(container, drawer, ctxProvider) {
 		var groupKey = selectors['main-out'] ? 'main-out' : (Object.keys(selectors)[0] || '');
 		var group = groupKey ? selectors[groupKey] : null;
 
-		actionsEl.innerHTML =
-			'<input type="search" class="hpd-input hpd-input-sm" data-f="ns" value="' + esc(state.nodeSearch) + '" placeholder="搜节点…" style="width:120px">' +
-			'<button type="button" class="hpd-btn hpd-btn-sm' + (state.hideTimeout ? ' hpd-btn-accent' : '') + '" data-act="toggle-to">' + (state.hideTimeout ? '仅看可用' : '隐藏超时') + '</button>' +
-			'<button type="button" class="hpd-btn hpd-btn-sm" data-act="batch-test"' + (state.testing ? ' disabled' : '') + '>' + (state.testing ? '测速中…' : '⚡ 测速') + '</button>' +
-			'<button type="button" class="hpd-btn hpd-btn-sm" data-act="update-sub"' + (state.updatingSub ? ' disabled' : '') + '>' + (state.updatingSub ? '更新中…' : '更新订阅') + '</button>';
+		var nsInput = actionsEl.querySelector('[data-f="ns"]');
+		if (!nsInput) {
+			actionsEl.innerHTML =
+				'<input type="search" class="hpd-input hpd-input-sm" data-f="ns" value="' + esc(state.nodeSearch) + '" placeholder="搜节点…" style="width:120px">' +
+				'<button type="button" class="hpd-btn hpd-btn-sm' + (state.hideTimeout ? ' hpd-btn-accent' : '') + '" data-act="toggle-to">' + (state.hideTimeout ? '仅看可用' : '隐藏超时') + '</button>' +
+				'<button type="button" class="hpd-btn hpd-btn-sm" data-act="batch-test"' + (state.testing ? ' disabled' : '') + '>' + (state.testing ? '测速中…' : '⚡ 测速') + '</button>' +
+				'<button type="button" class="hpd-btn hpd-btn-sm" data-act="update-sub"' + (state.updatingSub ? ' disabled' : '') + '>' + (state.updatingSub ? '更新中…' : '更新订阅') + '</button>';
 
-		actionsEl.querySelector('[data-f="ns"]').addEventListener('input', function(ev) {
-			state.nodeSearch = ev.target.value;
-			renderNodesTabBody(groupKey, group, ctx);
-		});
-		actionsEl.querySelector('[data-act="toggle-to"]').addEventListener('click', function() {
-			state.hideTimeout = !state.hideTimeout;
-			renderNodesTab();
-		});
-		actionsEl.querySelector('[data-act="batch-test"]').addEventListener('click', function() {
-			if (!group) return;
-			state.testing = true;
-			renderNodesTab();
-			var tags = (group.all || []).slice(0, 24).map(function(x) { return x.tag; });
-			api.testDelay('', tags).then(function(res) {
-				if (res && res.results && group.all) {
-					group.all.forEach(function(n) {
-						var r = res.results[n.tag];
-						if (r) n.delay_ms = r.ok ? r.delay : -1;
-					});
-					ctx.toast('已完成 ' + tags.length + ' 个节点测速', 'ok');
-				}
-			}).finally(function() { state.testing = false; renderNodesTab(); });
-		});
-		actionsEl.querySelector('[data-act="update-sub"]').addEventListener('click', function() {
-			state.updatingSub = true;
-			renderNodesTab();
-			api.updateSubscriptions().then(function(res) {
-				if (res && res.ok) {
-					ctx.toast('订阅更新完成（节点数：' + res.before + ' → ' + res.after + '）', 'ok');
-					ctx.refresh(true);
-				} else {
-					ctx.toast('订阅更新失败：' + (res && res.error || '未知错误'), 'err');
-				}
-			}).finally(function() { state.updatingSub = false; renderNodesTab(); });
-		});
+			actionsEl.querySelector('[data-f="ns"]').addEventListener('input', function(ev) {
+				state.nodeSearch = ev.target.value;
+				renderNodesTabBody(groupKey, group, ctx);
+			});
+			actionsEl.querySelector('[data-act="toggle-to"]').addEventListener('click', function() {
+				state.hideTimeout = !state.hideTimeout;
+				actionsEl.innerHTML = '';
+				renderNodesTab();
+			});
+			actionsEl.querySelector('[data-act="batch-test"]').addEventListener('click', function() {
+				if (!group) return;
+				state.testing = true;
+				actionsEl.innerHTML = '';
+				renderNodesTab();
+				var tags = (group.all || []).slice(0, 24).map(function(x) { return x.tag; });
+				api.testDelay('', tags).then(function(res) {
+					if (res && res.results && group.all) {
+						group.all.forEach(function(n) {
+							var r = res.results[n.tag];
+							if (r) n.delay_ms = r.ok ? r.delay : -1;
+						});
+						ctx.toast('已完成 ' + tags.length + ' 个节点测速', 'ok');
+					}
+				}).finally(function() { state.testing = false; actionsEl.innerHTML = ''; renderNodesTab(); });
+			});
+			actionsEl.querySelector('[data-act="update-sub"]').addEventListener('click', function() {
+				state.updatingSub = true;
+				actionsEl.innerHTML = '';
+				renderNodesTab();
+				api.updateSubscriptions().then(function(res) {
+					if (res && res.ok) {
+						ctx.toast('订阅更新完成（节点数：' + res.before + ' → ' + res.after + '）', 'ok');
+						ctx.refresh(true);
+					} else {
+						ctx.toast('订阅更新失败：' + (res && res.error || '未知错误'), 'err');
+					}
+				}).finally(function() { state.updatingSub = false; actionsEl.innerHTML = ''; renderNodesTab(); });
+			});
+		}
 
 		renderNodesTabBody(groupKey, group, ctx);
 	}
@@ -955,16 +963,18 @@ function createWorkspace(container, drawer, ctxProvider) {
 
 	function renderConnections() {
 		var ctx = ctxProvider();
-		actionsEl.innerHTML =
-			'<input type="search" class="hpd-input hpd-input-sm" data-f="cs" value="' + esc(state.connSearch) + '" placeholder="搜域名 / IP / 规则…">' +
-			'<button type="button" class="hpd-btn hpd-btn-sm" data-act="reload-c">刷新</button>' +
-			'<button type="button" class="hpd-btn hpd-btn-sm hpd-btn-danger" data-act="kill-all">断开全部</button>';
+		if (!actionsEl.querySelector('[data-f="cs"]')) {
+			actionsEl.innerHTML =
+				'<input type="search" class="hpd-input hpd-input-sm" data-f="cs" value="' + esc(state.connSearch) + '" placeholder="搜域名 / IP / 规则…">' +
+				'<button type="button" class="hpd-btn hpd-btn-sm" data-act="reload-c">刷新</button>' +
+				'<button type="button" class="hpd-btn hpd-btn-sm hpd-btn-danger" data-act="kill-all">断开全部</button>';
 
-		actionsEl.querySelector('[data-f="cs"]').addEventListener('input', function(ev) { state.connSearch = ev.target.value; loadConnections(); });
-		actionsEl.querySelector('[data-act="reload-c"]').addEventListener('click', loadConnections);
-		actionsEl.querySelector('[data-act="kill-all"]').addEventListener('click', function() {
-			api.closeConnection('').then(function() { ctx.toast('已断开全部活跃连接', 'ok'); loadConnections(); });
-		});
+			actionsEl.querySelector('[data-f="cs"]').addEventListener('input', function(ev) { state.connSearch = ev.target.value; loadConnections(); });
+			actionsEl.querySelector('[data-act="reload-c"]').addEventListener('click', loadConnections);
+			actionsEl.querySelector('[data-act="kill-all"]').addEventListener('click', function() {
+				api.closeConnection('').then(function() { ctx.toast('已断开全部活跃连接', 'ok'); loadConnections(); });
+			});
+		}
 
 		bodyEl.innerHTML = '';
 		if (!state.conns.length) {
@@ -1031,21 +1041,58 @@ function createWorkspace(container, drawer, ctxProvider) {
 			else openGroupDrawer(drawer, null, ctx);
 		});
 
-		bodyEl.innerHTML = '';
+		/* Persistent Route Hit Diagnostic Bar (never recreated while user interacts) */
+		var diagBar = bodyEl.querySelector('.hpd-diag-box');
+		var listMount = bodyEl.querySelector('[data-role="orch-list-mount"]');
+		if (!diagBar || !listMount) {
+			bodyEl.innerHTML = '';
+			diagBar = document.createElement('div');
+			diagBar.className = 'hpd-diag-box';
+			diagBar.innerHTML =
+				'<div class="hpd-diag-form">' +
+					'<select class="hpd-input hpd-input-sm" data-f="dip"></select>' +
+					'<input type="text" class="hpd-input hpd-input-sm hpd-mono" data-f="ddom" value="' + esc(state.diagDomain) + '" placeholder="输入域名诊断，如 lite.cn2gias.uk">' +
+					'<button type="button" class="hpd-btn hpd-btn-sm" data-act="run-diag">路由诊断</button>' +
+				'</div>' +
+				'<div class="hpd-diag-res" data-role="diag-res"></div>';
 
-		/* Built-in Route Hit Diagnostic Bar */
-		var diagBar = document.createElement('div');
-		diagBar.className = 'hpd-diag-box';
-		var devOpts = '<option value="">任意设备</option>' + onlineDevs.map(function(d) {
-			return '<option value="' + esc(d.ip) + '"' + (state.diagIp === d.ip ? ' selected' : '') + '>' + esc(d.name) + ' (' + esc(d.ip) + ')</option>';
-		}).join('');
-		diagBar.innerHTML =
-			'<div class="hpd-diag-form">' +
-				'<select class="hpd-input hpd-input-sm" data-f="dip">' + devOpts + '</select>' +
-				'<input type="text" class="hpd-input hpd-input-sm hpd-mono" data-f="ddom" value="' + esc(state.diagDomain) + '" placeholder="输入域名诊断，如 lite.cn2gias.uk">' +
-				'<button type="button" class="hpd-btn hpd-btn-sm" data-act="run-diag">路由诊断</button>' +
-			'</div>' +
-			'<div class="hpd-diag-res" data-role="diag-res"></div>';
+			var dipSel = diagBar.querySelector('[data-f="dip"]');
+			var ddomInput = diagBar.querySelector('[data-f="ddom"]');
+			dipSel.addEventListener('change', function() { state.diagIp = dipSel.value; });
+			ddomInput.addEventListener('input', function() { state.diagDomain = ddomInput.value; });
+			ddomInput.addEventListener('keydown', function(ev) {
+				if (ev.key === 'Enter') {
+					ev.preventDefault();
+					diagBar.querySelector('[data-act="run-diag"]').click();
+				}
+			});
+			diagBar.querySelector('[data-act="run-diag"]').addEventListener('click', function() {
+				state.diagIp = dipSel.value;
+				state.diagDomain = ddomInput.value.trim();
+				api.diagnoseRoute(state.diagDomain, state.diagIp).then(function(res) {
+					state.diagResult = res;
+					renderDiagResult();
+				});
+			});
+
+			listMount = document.createElement('div');
+			listMount.setAttribute('data-role', 'orch-list-mount');
+			bodyEl.appendChild(diagBar);
+			bodyEl.appendChild(listMount);
+		}
+
+		/* Sync device select options only when select is not focused and options changed */
+		var dipEl = diagBar.querySelector('[data-f="dip"]');
+		if (dipEl && document.activeElement !== dipEl) {
+			var optSig = onlineDevs.map(function(d) { return d.ip + ':' + d.name; }).join('|');
+			if (dipEl.getAttribute('data-sig') !== optSig) {
+				dipEl.innerHTML = '<option value="">任意设备</option>' + onlineDevs.map(function(d) {
+					return '<option value="' + esc(d.ip) + '"' + (state.diagIp === d.ip ? ' selected' : '') + '>' + esc(d.name) + ' (' + esc(d.ip) + ')</option>';
+				}).join('');
+				dipEl.setAttribute('data-sig', optSig);
+				dipEl.value = state.diagIp || '';
+			}
+		}
 
 		var diagResEl = diagBar.querySelector('[data-role="diag-res"]');
 		function renderDiagResult() {
@@ -1065,15 +1112,7 @@ function createWorkspace(container, drawer, ctxProvider) {
 		}
 		renderDiagResult();
 
-		diagBar.querySelector('[data-act="run-diag"]').addEventListener('click', function() {
-			state.diagIp = diagBar.querySelector('[data-f="dip"]').value;
-			state.diagDomain = diagBar.querySelector('[data-f="ddom"]').value.trim();
-			api.diagnoseRoute(state.diagDomain, state.diagIp).then(function(res) {
-				state.diagResult = res;
-				renderDiagResult();
-			});
-		});
-		bodyEl.appendChild(diagBar);
+		listMount.innerHTML = '';
 
 		if (state.orchView === 'groups') {
 			/* Strategy Groups (URLTest) Cards */
@@ -1115,7 +1154,7 @@ function createWorkspace(container, drawer, ctxProvider) {
 				});
 				gList.appendChild(gCard);
 			});
-			bodyEl.appendChild(gList);
+			listMount.appendChild(gList);
 			return;
 		}
 
@@ -1124,7 +1163,7 @@ function createWorkspace(container, drawer, ctxProvider) {
 			var banner = document.createElement('div');
 			banner.className = 'hpd-info-strip';
 			banner.textContent = '当前处于「' + fmt.modeLabel(mode) + '」模式，切换到「日常分流 / 自定义编排」后以下规则生效。';
-			bodyEl.appendChild(banner);
+			listMount.appendChild(banner);
 		}
 
 		var rList = document.createElement('div');
@@ -1177,11 +1216,14 @@ function createWorkspace(container, drawer, ctxProvider) {
 			});
 			rList.appendChild(rCard);
 		});
-		bodyEl.appendChild(rList);
+		listMount.appendChild(rList);
 	}
 
 	return {
 		update: function() {
+			var activeEl = document.activeElement;
+			if (activeEl && card.contains(activeEl) && /^(INPUT|SELECT|TEXTAREA)$/.test(activeEl.tagName))
+				return;
 			if (state.tab === 'nodes') renderNodesTab();
 			else if (state.tab === 'rules') renderRulesAndGroupsTab();
 			else if (state.tab === 'connections' && !state.conns.length) loadConnections();

@@ -29,7 +29,7 @@ function loadStylesheet() {
 	var base = (typeof L !== 'undefined' && L.resource)
 		? L.resource('homeproxy-dashboard/dashboard.css')
 		: '/luci-static/resources/homeproxy-dashboard/dashboard.css';
-	link.href = base + '?v=1.1.0';
+	link.href = base + '?v=1.1.1';
 	document.head.appendChild(link);
 }
 
