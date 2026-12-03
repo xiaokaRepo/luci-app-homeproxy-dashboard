@@ -103,6 +103,12 @@ test('mock-data.js produces complete snapshot and supports hotSwitch + orchestra
 	});
 	assert.equal(ap.ok, true);
 	assert.equal(mock.getOrchestration().routing_mode, 'gfwlist');
+
+	const diag = mock.diagnoseRoute('openai.com', '192.168.5.111');
+	assert.equal(diag.ok, true);
+	assert.ok(diag.chain.label);
+	assert.equal(mock.applyScene('daily').ok, true);
+	assert.ok(mock.getUsage().today.dmit_total > 0);
 });
 
 test('All LuCI frontend JS files parse cleanly without syntax errors', () => {

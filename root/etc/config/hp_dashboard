@@ -7,7 +7,7 @@ config global 'ui'
 	option flow_particles '1'
 	option menu_position 'homeproxy_first'
 	option show_idle_devices '0'
-	option visible_sections 'kpi,topology,charts,workspace'
+	option visible_sections 'kpi,topology,usage,charts,workspace'
 
 config api 'clash'
 	option enabled '1'

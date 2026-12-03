@@ -139,9 +139,9 @@ function create(container, callbacks) {
 
 	function filteredDevices(snap) {
 		var list = (snap && snap.devices) ? snap.devices : [];
-		var showIdle = !!(state.settings && state.settings.show_idle_devices);
+		var showOffline = !!(state.settings && state.settings.show_idle_devices);
 		return list.filter(function(d) {
-			if (!showIdle && !d.online && d.conn_count === 0 && (d.rx_bps + d.tx_bps) === 0)
+			if (!showOffline && !d.online)
 				return false;
 			if (state.filter === 'proxy' && d.proxy_conns === 0 && d.proxy_bps === 0)
 				return false;
@@ -259,7 +259,7 @@ function create(container, callbacks) {
 		var totalDevs = (snap.devices || []).length;
 
 		var countBadge = header.querySelector('[data-role="topo-count"]');
-		countBadge.textContent = devs.length + ' / ' + totalDevs + ' 设备';
+		countBadge.textContent = devs.length + ' 台在线';
 
 		/* Render Desktop 3-Column Topology Grid */
 		grid.innerHTML = '';

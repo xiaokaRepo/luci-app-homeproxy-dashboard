@@ -1,21 +1,25 @@
 #!/usr/bin/ucode
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
- * rpcd ucode backend for luci-app-homeproxy-dashboard
+ * rpcd ucode backend for luci-app-homeproxy-dashboard v1.1
  * Fuses sing-box Clash API telemetry with Linux nf_conntrack, ARP/neigh,
- * Tailscale peers, and HomeProxy UCI orchestration.
+ * Tailscale peers, daily/monthly usage accounting, route diagnosis,
+ * quick scenes, and full HomeProxy UCI rule & group orchestration.
  */
 'use strict';
 
 import { access, open, popen, readfile, stat, writefile } from 'fs';
 import { cursor } from 'uci';
 
-const STATE_FILE = '/tmp/hp_dashboard_state.json';
-const HIST_FILE  = '/tmp/hp_dashboard_history.json';
-const TS_CACHE   = '/tmp/hp_dashboard_ts.json';
-const MENU_FILE  = '/usr/share/luci/menu.d/luci-app-homeproxy-dashboard.json';
-const HP_BAK     = '/tmp/homeproxy.uci.bak';
-const MAX_HIST   = 150;
+const STATE_FILE      = '/tmp/hp_dashboard_state.json';
+const HIST_FILE       = '/tmp/hp_dashboard_history.json';
+const TS_CACHE        = '/tmp/hp_dashboard_ts.json';
+const USAGE_TMP       = '/tmp/hp_dashboard_usage.json';
+const USAGE_PERSIST   = '/etc/homeproxy/hp_dashboard_usage.json';
+const MENU_FILE       = '/usr/share/luci/menu.d/luci-app-homeproxy-dashboard.json';
+const HP_BAK          = '/tmp/homeproxy.uci.bak';
+const MAX_HIST        = 150;
+const USAGE_FLUSH_SEC = 60;
 
 function shellquote(s) {
 	return "'" + replace('' + (s ?? ''), "'", "'\\''") + "'";
@@ -32,35 +36,6 @@ function math_rand() {
 	f.close();
 	if (!raw || length(raw) < 2) return 0.5;
 	return ((ord(raw, 0) * 256 + ord(raw, 1)) / 65536.0);
-}
-
-function guess_icon(name, mac) {
-	const n = lc(name || '');
-	if (match(n, /iphone|android|pixel|xiaomi|redmi|huawei|phone|mobile/)) return 'phone';
-	if (match(n, /ipad|tablet/)) return 'tablet';
-	if (match(n, /macbook|laptop|thinkpad|notebook/)) return 'laptop';
-	if (match(n, /nas|synology|qnap|truenas|unraid/)) return 'nas';
-	if (match(n, /tv|appletv|shield|chromecast|roku|xbox|ps5|switch/)) return 'tv';
-	if (match(n, /server|pve|esxi|ubuntu|debian|docker|vps|linux/)) return 'server';
-	if (match(n, /router|ap|mesh|gateway|openwrt|mikrotik/)) return 'router';
-	if (match(n, /esp|tuya|hue|homekit|aqara|miio|camera|sensor|iot/)) return 'iot';
-	return 'desktop';
-}
-
-function resolve_outbound_label(tag, routing_nodes, nodes) {
-	if (!tag || tag === 'direct-out' || tag === 'direct') return '直连 Direct';
-	if (tag === 'block-out' || tag === 'block') return '阻断 Block';
-	if (tag === 'main-out') return '主出站 Main';
-	if (routing_nodes && routing_nodes[tag]) return routing_nodes[tag].label;
-	let m = match(tag, /^hp-node-(.+)$/);
-	if (m && nodes && nodes[m[1]]) return nodes[m[1]].label;
-	m = match(tag, /^cfg-(.+)-out$/);
-	if (m) {
-		if (routing_nodes && routing_nodes[m[1]]) return routing_nodes[m[1]].label;
-		if (nodes && nodes[m[1]]) return nodes[m[1]].label;
-	}
-	if (nodes && nodes[tag]) return nodes[tag].label;
-	return tag;
 }
 
 function read_json_file(path, fallback) {
@@ -124,6 +99,154 @@ function url_encode(s) {
 	return out;
 }
 
+function guess_icon(name, mac) {
+	const n = lc(name || '');
+	if (match(n, /iphone|android|pixel|xiaomi|redmi|huawei|phone|mobile/)) return 'phone';
+	if (match(n, /ipad|tablet/)) return 'tablet';
+	if (match(n, /macbook|laptop|thinkpad|notebook/)) return 'laptop';
+	if (match(n, /nas|synology|qnap|truenas|unraid/)) return 'nas';
+	if (match(n, /tv|appletv|apple-tv|shield|chromecast|roku|xbox|ps5|switch/)) return 'tv';
+	if (match(n, /server|pve|esxi|ubuntu|debian|docker|vps|linux/)) return 'server';
+	if (match(n, /router|ap|mesh|gateway|openwrt|mikrotik/)) return 'router';
+	if (match(n, /esp|tuya|hue|homekit|aqara|miio|camera|sensor|iot/)) return 'iot';
+	return 'desktop';
+}
+
+function resolve_outbound_label(tag, routing_nodes, nodes) {
+	if (!tag || tag === 'direct-out' || tag === 'direct') return '直连 Direct';
+	if (tag === 'block-out' || tag === 'block') return '阻断 Block';
+	if (tag === 'main-out') return '主出站 Main';
+	if (routing_nodes && routing_nodes[tag]) return routing_nodes[tag].label;
+	let m = match(tag, /^hp-node-(.+)$/);
+	if (m && nodes && nodes[m[1]]) return nodes[m[1]].label;
+	m = match(tag, /^cfg-(.+)-out(-raw)?$/);
+	if (m) {
+		if (routing_nodes && routing_nodes[m[1]]) return routing_nodes[m[1]].label;
+		if (nodes && nodes[m[1]]) return nodes[m[1]].label;
+	}
+	if (nodes && nodes[tag]) return nodes[tag].label;
+	return tag;
+}
+
+function to_str_array(val) {
+	if (type(val) === 'array') return filter(val, (x) => x !== null && length(trim('' + x)) > 0);
+	if (val !== null && length(trim('' + val)) > 0) return [trim('' + val)];
+	return [];
+}
+
+function arr_remove(arr, val) {
+	return filter(arr || [], (x) => x !== val);
+}
+
+function arr_add_unique(arr, val) {
+	const list = filter(arr || [], (x) => x && x !== val);
+	push(list, val);
+	return list;
+}
+
+function date_keys() {
+	const lt = localtime();
+	const day = sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday);
+	const month = sprintf('%04d-%02d', lt.year, lt.mon);
+	return { day, month };
+}
+
+function load_usage_store() {
+	let store = read_json_file(USAGE_TMP, null);
+	if (!store) store = read_json_file(USAGE_PERSIST, null);
+	if (type(store) !== 'object')
+		store = { last_flush: 0, days: {}, months: {} };
+	if (type(store.days) !== 'object') store.days = {};
+	if (type(store.months) !== 'object') store.months = {};
+	return store;
+}
+
+function prune_usage_bucket(map_obj, max_keep) {
+	const ks = sort(keys(map_obj));
+	if (length(ks) > max_keep) {
+		const drop = length(ks) - max_keep;
+		for (let i = 0; i < drop; i++)
+			delete map_obj[ks[i]];
+	}
+}
+
+function add_usage_delta(store, day_key, month_key, ob_deltas, dev_deltas, now_ts) {
+	for (let pair in [[store.days, day_key, 31], [store.months, month_key, 12]]) {
+		const container = pair[0], key = pair[1], max_keep = pair[2];
+		if (!container[key])
+			container[key] = { outbounds: {}, devices: {} };
+		const b = container[key];
+
+		for (let tag in ob_deltas) {
+			const d = ob_deltas[tag];
+			if ((d.rx + d.tx) <= 0) continue;
+			if (!b.outbounds[tag])
+				b.outbounds[tag] = { rx: 0, tx: 0, label: d.label, kind: d.kind };
+			b.outbounds[tag].rx += d.rx;
+			b.outbounds[tag].tx += d.tx;
+			if (d.label) b.outbounds[tag].label = d.label;
+			if (d.kind) b.outbounds[tag].kind = d.kind;
+		}
+		for (let ip in dev_deltas) {
+			const d = dev_deltas[ip];
+			if ((d.rx + d.tx) <= 0) continue;
+			if (!b.devices[ip])
+				b.devices[ip] = { rx: 0, tx: 0, name: d.name || ip };
+			b.devices[ip].rx += d.rx;
+			b.devices[ip].tx += d.tx;
+			if (d.name) b.devices[ip].name = d.name;
+		}
+		prune_usage_bucket(container, max_keep);
+	}
+	write_json_file(USAGE_TMP, store);
+	if ((now_ts - (store.last_flush || 0)) >= USAGE_FLUSH_SEC) {
+		store.last_flush = now_ts;
+		write_json_file(USAGE_TMP, store);
+		write_json_file(USAGE_PERSIST, store);
+	}
+}
+
+function format_usage_summary(store) {
+	const dk = date_keys();
+	function summarize(bucket) {
+		const obs = [];
+		const devs = [];
+		let total_rx = 0, total_tx = 0, dmit_rx = 0, dmit_tx = 0;
+		if (bucket && type(bucket.outbounds) === 'object') {
+			for (let tag in bucket.outbounds) {
+				const o = bucket.outbounds[tag];
+				total_rx += (o.rx || 0);
+				total_tx += (o.tx || 0);
+				if (index(lc(tag + ' ' + (o.label || '')), 'dmit') !== -1) {
+					dmit_rx += (o.rx || 0);
+					dmit_tx += (o.tx || 0);
+				}
+				push(obs, { tag, label: o.label || tag, kind: o.kind || 'proxy', rx: o.rx || 0, tx: o.tx || 0, total: (o.rx || 0) + (o.tx || 0) });
+			}
+		}
+		if (bucket && type(bucket.devices) === 'object') {
+			for (let ip in bucket.devices) {
+				const d = bucket.devices[ip];
+				push(devs, { ip, name: d.name || ip, rx: d.rx || 0, tx: d.tx || 0, total: (d.rx || 0) + (d.tx || 0) });
+			}
+		}
+		sort(obs, (a, b) => b.total - a.total);
+		sort(devs, (a, b) => b.total - a.total);
+		return {
+			total_rx, total_tx, total: total_rx + total_tx,
+			dmit_rx, dmit_tx, dmit_total: dmit_rx + dmit_tx,
+			outbounds: slice(obs, 0, 12),
+			devices: slice(devs, 0, 12)
+		};
+	}
+	return {
+		day_key: dk.day,
+		month_key: dk.month,
+		today: summarize(store.days[dk.day]),
+		month: summarize(store.months[dk.month])
+	};
+}
+
 function get_clash_cfg(u) {
 	const enabled = (u.get('hp_dashboard', 'clash', 'enabled') || '1') === '1';
 	const listen = u.get('hp_dashboard', 'clash', 'listen') || '127.0.0.1';
@@ -178,24 +301,22 @@ function clash_request(cfg, method, path, body, timeout_sec) {
 function get_router_info(prev_state) {
 	const hostname = trim(readfile('/proc/sys/kernel/hostname') || 'OpenWrt');
 	const model = trim(readfile('/tmp/sysinfo/model') || 'OpenWrt Router');
-	const load_raw = split(trim(readfile('/proc/loadavg') || '0 0 0'), /\s+/);
-	const uptime_raw = split(trim(readfile('/proc/uptime') || '0 0'), /\s+/);
+	const load_raw = split(trim(readfile('/proc/loadavg') || '0 0 0'), /[ \t]+/);
+	const uptime_raw = split(trim(readfile('/proc/uptime') || '0 0'), /[ \t]+/);
 
-	/* Memory */
 	let mem_total = 0, mem_avail = 0;
 	const mem_txt = readfile('/proc/meminfo') || '';
 	for (let line in split(mem_txt, '\n')) {
-		let m = match(line, /^MemTotal:\s+(\d+)/);
+		let m = match(line, /^MemTotal:[ \t]+([0-9]+)/);
 		if (m) mem_total = +m[1];
-		m = match(line, /^MemAvailable:\s+(\d+)/);
+		m = match(line, /^MemAvailable:[ \t]+([0-9]+)/);
 		if (m) mem_avail = +m[1];
 	}
 
-	/* CPU usage delta from /proc/stat */
 	let cpu_pct = 0;
 	let cpu_cur = null;
 	const stat_line = split(readfile('/proc/stat') || '', '\n')[0] || '';
-	const parts = split(trim(stat_line), /\s+/);
+	const parts = split(trim(stat_line), /[ \t]+/);
 	if (parts[0] === 'cpu' && length(parts) >= 5) {
 		let total = 0;
 		for (let i = 1; i < length(parts); i++)
@@ -210,28 +331,25 @@ function get_router_info(prev_state) {
 		}
 	}
 
-	/* Router LAN IP */
 	let lan_ip = '';
 	const ip_out = run_cmd("ip -4 -o addr show dev br-lan 2>/dev/null || ip -4 -o addr show 2>/dev/null | grep -v '127.0.0.1'");
-	const ip_m = match(ip_out, /inet\s+([0-9.]+)\//);
+	const ip_m = match(ip_out, /inet[ \t]+([0-9.]+)\//);
 	if (ip_m) lan_ip = ip_m[1];
 
-	/* Gateway IP */
 	let gw_ip = '';
 	const rt_out = run_cmd('ip -4 route show default 2>/dev/null');
-	const gw_m = match(rt_out, /via\s+([0-9.]+)/);
+	const gw_m = match(rt_out, /via[ \t]+([0-9.]+)/);
 	if (gw_m) gw_ip = gw_m[1];
 
-	/* sing-box process & RSS */
 	const sb_pid = trim(run_cmd('pidof sing-box 2>/dev/null'));
 	let sb_rss_kb = 0;
 	let sb_running = false;
 	if (sb_pid) {
-		const first_pid = split(sb_pid, /\s+/)[0];
+		const first_pid = split(sb_pid, /[ \t]+/)[0];
 		const st = readfile(`/proc/${first_pid}/status`) || '';
 		if (st) {
 			sb_running = true;
-			const rm = match(st, /VmRSS:\s+(\d+)/);
+			const rm = match(st, /VmRSS:[ \t]+([0-9]+)/);
 			if (rm) sb_rss_kb = +rm[1];
 		}
 	}
@@ -239,30 +357,21 @@ function get_router_info(prev_state) {
 	let sb_ver = '';
 	if (!prev_state?.sb_ver) {
 		const vo = run_cmd('sing-box version 2>/dev/null | head -n 1');
-		const vm = match(vo, /version\s+([0-9.a-zA-Z-]+)/);
+		const vm = match(vo, /version[ \t]+([0-9.a-zA-Z-]+)/);
 		sb_ver = vm ? vm[1] : '';
 	} else {
 		sb_ver = prev_state.sb_ver;
 	}
 
 	return {
-		hostname,
-		model,
-		lan_ip,
-		gw_ip,
+		hostname, model, lan_ip, gw_ip,
 		uptime: +(uptime_raw[0] || 0),
 		load: [+(load_raw[0] || 0), +(load_raw[1] || 0), +(load_raw[2] || 0)],
-		cpu_pct,
-		cpu_raw: cpu_cur,
-		mem_total_kb: mem_total,
-		mem_avail_kb: mem_avail,
-		sb_running,
-		sb_rss_kb,
-		sb_ver
+		cpu_pct, cpu_raw: cpu_cur,
+		mem_total_kb: mem_total, mem_avail_kb: mem_avail,
+		sb_running, sb_rss_kb, sb_ver
 	};
 }
-
-
 
 function load_device_metadata(u) {
 	const by_ip = {};
@@ -270,27 +379,24 @@ function load_device_metadata(u) {
 	const mac_to_name = {};
 	const ip_to_name = {};
 
-	/* /etc/hosts */
 	for (let line in split(readfile('/etc/hosts') || '', '\n')) {
 		const t = trim(replace(line, /#.*$/, ''));
 		if (!t) continue;
-		const cols = split(t, /\s+/);
+		const cols = split(t, /[ \t]+/);
 		if (length(cols) >= 2 && is_private_lan_ip(cols[0]))
 			ip_to_name[cols[0]] = cols[1];
 	}
 
-	/* /etc/ethers */
 	for (let line in split(readfile('/etc/ethers') || '', '\n')) {
 		const t = trim(replace(line, /#.*$/, ''));
 		if (!t) continue;
-		const cols = split(t, /\s+/);
+		const cols = split(t, /[ \t]+/);
 		if (length(cols) >= 2)
 			mac_to_name[lc(cols[0])] = cols[1];
 	}
 
-	/* /tmp/dhcp.leases */
 	for (let line in split(readfile('/tmp/dhcp.leases') || '', '\n')) {
-		const cols = split(trim(line), /\s+/);
+		const cols = split(trim(line), /[ \t]+/);
 		if (length(cols) >= 4) {
 			const mac = lc(cols[1]);
 			const ip = cols[2];
@@ -302,7 +408,6 @@ function load_device_metadata(u) {
 		}
 	}
 
-	/* UCI custom aliases */
 	const aliases_by_mac = {};
 	const aliases_by_ip = {};
 	u.foreach('hp_dashboard', 'device', (sec) => {
@@ -318,20 +423,16 @@ function load_device_metadata(u) {
 		if (rec.ip) aliases_by_ip[rec.ip] = rec;
 	});
 
-	/* ip neigh */
 	const neigh_out = run_cmd('ip -4 neigh show 2>/dev/null');
 	for (let line in split(neigh_out, '\n')) {
-		const m = match(line, /^([0-9.]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s+(\S+)/);
+		const m = match(line, /^([0-9.]+)[ \t]+dev[ \t]+([^ \t]+)[ \t]+lladdr[ \t]+([0-9a-fA-F:]+)[ \t]+([^ \t]+)/);
 		if (!m) continue;
 		const ip = m[1], dev = m[2], mac = lc(m[3]), state = m[4];
 		if (!is_private_lan_ip(ip)) continue;
 		const custom = aliases_by_mac[mac] || aliases_by_ip[ip] || null;
 		const auto_name = ip_to_name[ip] || mac_to_name[mac] || '';
 		const info = {
-			ip,
-			mac,
-			iface: dev,
-			neigh_state: state,
+			ip, mac, iface: dev, neigh_state: state,
 			online: (state === 'REACHABLE' || state === 'DELAY' || state === 'PROBE'),
 			name: (custom && custom.alias) ? custom.alias : (auto_name || ip),
 			hostname: auto_name,
@@ -343,7 +444,6 @@ function load_device_metadata(u) {
 		by_mac[mac] = info;
 	}
 
-	/* Tailscale peers (cached 15s) */
 	const now = time();
 	let ts_cache = read_json_file(TS_CACHE, null);
 	if (!ts_cache || (now - (ts_cache.ts || 0)) > 15) {
@@ -358,15 +458,9 @@ function load_device_metadata(u) {
 					if (parsed?.Peer) {
 						for (let k in parsed.Peer) {
 							const p = parsed.Peer[k];
-							const ips = p.TailscaleIPs || [];
-							for (let tip in ips) {
-								if (match(tip, /^[0-9.]+$/)) {
-									peers[tip] = {
-										name: p.HostName || p.DNSName || tip,
-										online: !!p.Online,
-										os: p.OS || ''
-									};
-								}
+							for (let tip in (p.TailscaleIPs || [])) {
+								if (match(tip, /^[0-9.]+$/))
+									peers[tip] = { name: p.HostName || p.DNSName || tip, online: !!p.Online, os: p.OS || '' };
 							}
 						}
 					}
@@ -380,17 +474,15 @@ function load_device_metadata(u) {
 	return { by_ip, by_mac, aliases_by_ip, aliases_by_mac, ip_to_name, ts: ts_cache };
 }
 
-
-
 function load_homeproxy_meta(u) {
 	const routing_mode = u.get('homeproxy', 'config', 'routing_mode') || 'gfwlist';
 	const proxy_mode = u.get('homeproxy', 'config', 'proxy_mode') || 'redirect_tproxy';
 	const main_node = u.get('homeproxy', 'config', 'main_node') || 'nil';
 	const default_outbound = u.get('homeproxy', 'routing', 'default_outbound') || 'direct-out';
 	const lan_proxy_mode = u.get('homeproxy', 'control', 'lan_proxy_mode') || 'disabled';
-	const lan_direct_ips = u.get('homeproxy', 'control', 'lan_direct_ipv4_ips') || [];
-	const lan_proxy_ips = u.get('homeproxy', 'control', 'lan_proxy_ipv4_ips') || [];
-	const lan_gaming_ips = u.get('homeproxy', 'control', 'lan_gaming_mode_ipv4_ips') || [];
+	const lan_direct_ips = to_str_array(u.get('homeproxy', 'control', 'lan_direct_ipv4_ips'));
+	const lan_proxy_ips = to_str_array(u.get('homeproxy', 'control', 'lan_proxy_ipv4_ips'));
+	const lan_gaming_ips = to_str_array(u.get('homeproxy', 'control', 'lan_gaming_mode_ipv4_ips'));
 
 	const nodes = {};
 	const nodes_list = [];
@@ -412,13 +504,18 @@ function load_homeproxy_meta(u) {
 	const routing_nodes_list = [];
 	u.foreach('homeproxy', 'routing_node', (cfg) => {
 		const id = cfg['.name'];
+		const unodes = to_str_array(cfg.urltest_nodes);
 		const rec = {
 			id,
 			tag: `cfg-${id}-out`,
 			label: cfg.label || id,
 			enabled: cfg.enabled === '1',
 			node: cfg.node || '',
-			node_label: (cfg.node === 'urltest') ? 'URLTest' : (nodes[cfg.node]?.label || cfg.node || '')
+			node_label: (cfg.node === 'urltest') ? 'URLTest' : (nodes[cfg.node]?.label || cfg.node || ''),
+			urltest_nodes: unodes,
+			urltest_url: cfg.urltest_url || 'https://www.gstatic.com/generate_204',
+			urltest_interval: +(cfg.urltest_interval || 300),
+			urltest_tolerance: +(cfg.urltest_tolerance || 100)
 		};
 		routing_nodes[id] = rec;
 		push(routing_nodes_list, rec);
@@ -426,21 +523,23 @@ function load_homeproxy_meta(u) {
 
 	const device_rules = {};
 	const routing_rules = [];
+	let rule_idx = 0;
 	u.foreach('homeproxy', 'routing_rule', (cfg) => {
 		const id = cfg['.name'];
-		const src_ips = (type(cfg.source_ip_cidr) === 'array') ? cfg.source_ip_cidr : (cfg.source_ip_cidr ? [cfg.source_ip_cidr] : []);
+		const src_ips = to_str_array(cfg.source_ip_cidr);
 		const rec = {
 			id,
+			order: ++rule_idx,
 			label: cfg.label || id,
 			enabled: cfg.enabled === '1',
 			mode: cfg.mode || 'default',
 			outbound: cfg.outbound || '',
 			outbound_label: resolve_outbound_label(cfg.outbound, routing_nodes, nodes),
 			source_ip_cidr: src_ips,
-			domain: (type(cfg.domain) === 'array') ? cfg.domain : (cfg.domain ? [cfg.domain] : []),
-			domain_suffix: (type(cfg.domain_suffix) === 'array') ? cfg.domain_suffix : (cfg.domain_suffix ? [cfg.domain_suffix] : []),
-			rule_set: (type(cfg.rule_set) === 'array') ? cfg.rule_set : (cfg.rule_set ? [cfg.rule_set] : []),
-			managed: !!match(id, /^hpd_dev_/)
+			domain: to_str_array(cfg.domain),
+			domain_suffix: to_str_array(cfg.domain_suffix),
+			rule_set: to_str_array(cfg.rule_set),
+			managed: !!match(id, /^hpd_/)
 		};
 		push(routing_rules, rec);
 		if (rec.enabled && length(src_ips) > 0) {
@@ -462,30 +561,26 @@ function load_homeproxy_meta(u) {
 		});
 	});
 
+	/* Detect active quick scene */
+	let active_scene = 'daily';
+	if (routing_mode === 'global' && main_node === 'self_dmit_eb')
+		active_scene = 'dmit_emergency';
+	else if (lan_proxy_mode === 'listed_only' && length(lan_proxy_ips) === 0)
+		active_scene = 'direct';
+	else if (routing_mode === 'custom')
+		active_scene = 'daily';
+
 	return {
-		routing_mode,
-		proxy_mode,
-		main_node,
+		routing_mode, proxy_mode, main_node,
 		main_node_label: nodes[main_node]?.label || main_node,
 		default_outbound,
 		default_outbound_label: resolve_outbound_label(default_outbound, routing_nodes, nodes),
-		control: {
-			lan_proxy_mode,
-			lan_direct_ips: (type(lan_direct_ips) === 'array') ? lan_direct_ips : [lan_direct_ips],
-			lan_proxy_ips: (type(lan_proxy_ips) === 'array') ? lan_proxy_ips : [lan_proxy_ips],
-			lan_gaming_ips: (type(lan_gaming_ips) === 'array') ? lan_gaming_ips : [lan_gaming_ips]
-		},
-		nodes,
-		nodes_list,
-		routing_nodes,
-		routing_nodes_list,
-		routing_rules,
-		device_rules,
-		rulesets
+		active_scene,
+		control: { lan_proxy_mode, lan_direct_ips, lan_proxy_ips, lan_gaming_ips },
+		nodes, nodes_list, routing_nodes, routing_nodes_list,
+		routing_rules, device_rules, rulesets
 	};
 }
-
-
 
 function device_policy_summary(ip, hp_meta) {
 	if (hp_meta.routing_mode === 'custom') {
@@ -506,7 +601,7 @@ function device_policy_summary(ip, hp_meta) {
 	if (ctrl.lan_proxy_mode === 'listed_only') {
 		if (index(ctrl.lan_proxy_ips, ip) !== -1)
 			return { action: 'proxy', label: '指定代理', target: 'main-out' };
-		return { action: 'direct', label: '未在代理列表', target: 'direct-out' };
+		return { action: 'direct', label: '全员直连', target: 'direct-out' };
 	}
 	return { action: 'default', label: '跟随规则', target: '' };
 }
@@ -542,7 +637,6 @@ function parse_conntrack(router_ip, gw_ip) {
 		}
 		if (!is_private_lan_ip(src)) continue;
 		if (src === router_ip) continue;
-		/* Skip direct router management/DNS/SSH traffic */
 		if (dst === router_ip && (dport === 53 || dport === 80 || dport === 443 || dport === 22 || dport === 5330 || dport === 5331 || dport === 5333))
 			continue;
 		if (!dst || dst === '127.0.0.1' || dst === gw_ip) continue;
@@ -556,10 +650,16 @@ function parse_conntrack(router_ip, gw_ip) {
 	return flows;
 }
 
+function proxy_last_delay(p) {
+	if (!p || type(p.history) !== 'array' || length(p.history) === 0) return null;
+	const d = p.history[length(p.history) - 1]?.delay;
+	return (d !== null && +d > 0) ? +d : null;
+}
+
 function build_snapshot() {
 	const u = cursor();
 	const now = time();
-	const prev = read_json_file(STATE_FILE, { ts: now - 2, dev_bytes: {}, edge_bytes: {}, ct_bytes: {}, clash_bytes: {} });
+	const prev = read_json_file(STATE_FILE, { ts: now - 2, clash_bytes: {}, ct_bytes: {} });
 	const dt = (now - (prev.ts || (now - 2)));
 	const elapsed = (dt >= 1 && dt <= 60) ? dt : 2;
 
@@ -568,7 +668,6 @@ function build_snapshot() {
 	const hp_meta = load_homeproxy_meta(u);
 	const dev_meta = load_device_metadata(u);
 
-	/* 1. Fetch Clash API connections & proxies */
 	const conn_res = clash_request(clash_cfg, 'GET', '/connections', null, 2);
 	const prox_res = clash_request(clash_cfg, 'GET', '/proxies', null, 2);
 	const clash_ok = !!(conn_res.ok || prox_res.ok);
@@ -576,17 +675,12 @@ function build_snapshot() {
 	const clash_conns = (conn_res.ok && type(conn_res.data?.connections) === 'array') ? conn_res.data.connections : [];
 	const clash_proxies = (prox_res.ok && type(prox_res.data?.proxies) === 'object') ? prox_res.data.proxies : {};
 
-	/* Build selector/outbound catalog */
 	const selectors = {};
 	const outbounds_map = {};
 
 	function ensure_outbound(tag, kind_hint) {
 		if (!outbounds_map[tag]) {
 			const p = clash_proxies[tag];
-			let delay_ms = null;
-			if (p && type(p.history) === 'array' && length(p.history) > 0) {
-				delay_ms = p.history[length(p.history) - 1]?.delay || null;
-			}
 			const is_direct = (tag === 'direct-out' || tag === 'DIRECT' || kind_hint === 'direct');
 			const is_block = (tag === 'block-out' || tag === 'REJECT' || kind_hint === 'block');
 			const is_ts = (tag === 'tailscale0' || kind_hint === 'tailscale');
@@ -599,11 +693,8 @@ function build_snapshot() {
 				now: p?.now || null,
 				now_label: p?.now ? resolve_outbound_label(p.now, hp_meta.routing_nodes, hp_meta.nodes) : null,
 				all: p?.all || [],
-				delay_ms,
-				rx_bps: 0,
-				tx_bps: 0,
-				conn_count: 0,
-				clients_map: {}
+				delay_ms: proxy_last_delay(p),
+				rx_bps: 0, tx_bps: 0, conn_count: 0, clients_map: {}
 			};
 		}
 		return outbounds_map[tag];
@@ -622,9 +713,7 @@ function build_snapshot() {
 					tag: t,
 					label: resolve_outbound_label(t, hp_meta.routing_nodes, hp_meta.nodes),
 					type: clash_proxies[t]?.type || '',
-					delay_ms: (clash_proxies[t]?.history && length(clash_proxies[t].history) > 0)
-						? clash_proxies[t].history[length(clash_proxies[t].history) - 1]?.delay
-						: null
+					delay_ms: proxy_last_delay(clash_proxies[t])
 				}))
 			};
 		}
@@ -637,7 +726,6 @@ function build_snapshot() {
 		ensure_outbound(active_tag, 'proxy');
 	}
 
-	/* 2. Accumulate Clash API proxied flows */
 	const next_clash_bytes = {};
 	const dev_acc = {};
 	const lane_acc = {
@@ -649,6 +737,19 @@ function build_snapshot() {
 	const edge_d2l = {};
 	const edge_l2o = {};
 	const proxied_5tuples = {};
+	const ob_usage_delta = {};
+	const dev_usage_delta = {};
+
+	function add_usage_ob(tag, label, kind, rx, tx) {
+		if (!ob_usage_delta[tag]) ob_usage_delta[tag] = { rx: 0, tx: 0, label, kind };
+		ob_usage_delta[tag].rx += rx;
+		ob_usage_delta[tag].tx += tx;
+	}
+	function add_usage_dev(ip, name, rx, tx) {
+		if (!dev_usage_delta[ip]) dev_usage_delta[ip] = { rx: 0, tx: 0, name };
+		dev_usage_delta[ip].rx += rx;
+		dev_usage_delta[ip].tx += tx;
+	}
 
 	function ensure_dev(ip) {
 		if (!dev_acc[ip]) {
@@ -665,21 +766,14 @@ function build_snapshot() {
 				note: meta?.note || custom?.note || '',
 				online: meta ? meta.online : true,
 				policy,
-				rx_bps: 0,
-				tx_bps: 0,
-				proxy_bps: 0,
-				direct_bps: 0,
-				conn_count: 0,
-				proxy_conns: 0,
-				direct_conns: 0,
-				outbounds_map: {},
-				domains_map: {}
+				rx_bps: 0, tx_bps: 0, proxy_bps: 0, direct_bps: 0,
+				conn_count: 0, proxy_conns: 0, direct_conns: 0,
+				outbounds_map: {}, domains_map: {}
 			};
 		}
 		return dev_acc[ip];
 	}
 
-	/* Pre-seed discovered LAN devices */
 	for (let ip in dev_meta.by_ip) {
 		if (ip === router.lan_ip || ip === router.gw_ip) continue;
 		ensure_dev(ip);
@@ -710,7 +804,6 @@ function build_snapshot() {
 		const tx_bps = d_ul / elapsed;
 
 		const chains = (type(c.chains) === 'array' && length(c.chains) > 0) ? c.chains : ['main-out'];
-		/* chains[0] is the leaf concrete outbound in sing-box Clash API (e.g. hp-node-xxx or direct-out) */
 		const out_tag = chains[0] || 'main-out';
 		const is_direct = (out_tag === 'direct-out' || out_tag === 'DIRECT');
 		const is_block = (out_tag === 'block-out' || out_tag === 'REJECT');
@@ -748,16 +841,20 @@ function build_snapshot() {
 		ob.conn_count += 1;
 		ob.clients_map[sip] = true;
 
+		if (d_dl > 0 || d_ul > 0) {
+			add_usage_ob(out_tag, ob.label, ob.kind, d_dl, d_ul);
+			add_usage_dev(sip, dev.name, d_dl, d_ul);
+		}
+
 		add_edge(edge_d2l, `${sip}->${lane_id}`, sip, lane_id, lane_id, rx_bps, tx_bps);
 		add_edge(edge_l2o, `${lane_id}->${out_tag}`, lane_id, out_tag, lane_id, rx_bps, tx_bps);
 	}
 
-	/* 3. Fuse kernel nf_conntrack flows (direct bypass & tailscale traffic) */
 	const ct_flows = parse_conntrack(router.lan_ip, router.gw_ip);
 	const next_ct_bytes = {};
 	for (let f in ct_flows) {
 		const fk = `${f.src}:${f.sport}->${f.dst}:${f.dport}`;
-		if (proxied_5tuples[fk]) continue; /* Already counted in sing-box Clash API */
+		if (proxied_5tuples[fk]) continue;
 
 		next_ct_bytes[f.id] = { ul: f.tx_bytes, dl: f.rx_bytes };
 		const prev_f = prev.ct_bytes ? prev.ct_bytes[f.id] : null;
@@ -790,45 +887,47 @@ function build_snapshot() {
 		ob.conn_count += 1;
 		ob.clients_map[f.src] = true;
 
+		if (d_dl > 0 || d_ul > 0) {
+			add_usage_ob(out_tag, ob.label, ob.kind, d_dl, d_ul);
+			add_usage_dev(f.src, dev.name, d_dl, d_ul);
+		}
+
 		add_edge(edge_d2l, `${f.src}->${lane_id}`, f.src, lane_id, lane_id, rx_bps, tx_bps);
 		add_edge(edge_l2o, `${lane_id}->${out_tag}`, lane_id, out_tag, lane_id, rx_bps, tx_bps);
 	}
 
-	/* 4. Format arrays & totals */
+	/* Update daily/monthly usage counters */
+	const usage_store = load_usage_store();
+	const dk = date_keys();
+	if (length(keys(ob_usage_delta)) > 0 || length(keys(dev_usage_delta)) > 0) {
+		add_usage_delta(usage_store, dk.day, dk.month, ob_usage_delta, dev_usage_delta, now);
+	}
+	const usage_summary = format_usage_summary(usage_store);
+
 	let total_rx = 0, total_tx = 0, active_devs = 0, proxy_devs = 0;
 	const devices = [];
 	for (let ip in dev_acc) {
 		const d = dev_acc[ip];
 		total_rx += d.rx_bps;
 		total_tx += d.tx_bps;
-		if (d.online || d.conn_count > 0) active_devs++;
-		if (d.proxy_conns > 0) proxy_devs++;
+		if (d.online) active_devs++;
+		if (d.online && d.proxy_conns > 0) proxy_devs++;
 
 		const top_domains = sort(keys(d.domains_map), (a, b) => d.domains_map[b] - d.domains_map[a]);
 		const out_tags = sort(keys(d.outbounds_map), (a, b) => d.outbounds_map[b] - d.outbounds_map[a]);
 
 		push(devices, {
-			ip: d.ip,
-			mac: d.mac,
-			name: d.name,
-			hostname: d.hostname,
-			alias: d.alias,
-			icon: d.icon,
-			note: d.note,
-			online: d.online,
-			policy: d.policy,
-			rx_bps: math_round(d.rx_bps),
-			tx_bps: math_round(d.tx_bps),
-			proxy_bps: math_round(d.proxy_bps),
-			direct_bps: math_round(d.direct_bps),
-			conn_count: d.conn_count,
-			proxy_conns: d.proxy_conns,
-			direct_conns: d.direct_conns,
+			ip: d.ip, mac: d.mac, name: d.name, hostname: d.hostname, alias: d.alias,
+			icon: d.icon, note: d.note, online: d.online, policy: d.policy,
+			rx_bps: math_round(d.rx_bps), tx_bps: math_round(d.tx_bps),
+			proxy_bps: math_round(d.proxy_bps), direct_bps: math_round(d.direct_bps),
+			conn_count: d.conn_count, proxy_conns: d.proxy_conns, direct_conns: d.direct_conns,
 			outbounds: slice(out_tags, 0, 5),
 			top_domains: slice(top_domains, 0, 5)
 		});
 	}
 	sort(devices, (a, b) => {
+		if (a.online !== b.online) return a.online ? -1 : 1;
 		const ba = a.rx_bps + a.tx_bps, bb = b.rx_bps + b.tx_bps;
 		if (bb !== ba) return bb - ba;
 		if (b.conn_count !== a.conn_count) return b.conn_count - a.conn_count;
@@ -841,13 +940,9 @@ function build_snapshot() {
 		if (lid === 'tailscale' && !dev_meta.ts.up && l.conn_count === 0) continue;
 		if (lid === 'block' && l.conn_count === 0) continue;
 		push(lanes, {
-			id: l.id,
-			label: l.label,
-			kind: l.kind,
-			rx_bps: math_round(l.rx_bps),
-			tx_bps: math_round(l.tx_bps),
-			conn_count: l.conn_count,
-			device_count: length(keys(l.devs))
+			id: l.id, label: l.label, kind: l.kind,
+			rx_bps: math_round(l.rx_bps), tx_bps: math_round(l.tx_bps),
+			conn_count: l.conn_count, device_count: length(keys(l.devs))
 		});
 	}
 
@@ -855,18 +950,11 @@ function build_snapshot() {
 	for (let otag in outbounds_map) {
 		const o = outbounds_map[otag];
 		push(outbounds, {
-			tag: o.tag,
-			label: o.label,
-			type: o.type,
-			kind: o.kind,
-			is_selector: o.is_selector,
-			now: o.now,
-			now_label: o.now_label,
+			tag: o.tag, label: o.label, type: o.type, kind: o.kind,
+			is_selector: o.is_selector, now: o.now, now_label: o.now_label,
 			delay_ms: o.delay_ms,
-			rx_bps: math_round(o.rx_bps),
-			tx_bps: math_round(o.tx_bps),
-			conn_count: o.conn_count,
-			clients: keys(o.clients_map)
+			rx_bps: math_round(o.rx_bps), tx_bps: math_round(o.tx_bps),
+			conn_count: o.conn_count, clients: keys(o.clients_map)
 		});
 	}
 	sort(outbounds, (a, b) => {
@@ -875,13 +963,9 @@ function build_snapshot() {
 		return b.conn_count - a.conn_count;
 	});
 
-	/* Persist delta state & 5-min history ring buffer */
 	write_json_file(STATE_FILE, {
-		ts: now,
-		cpu: router.cpu_raw,
-		sb_ver: router.sb_ver,
-		clash_bytes: next_clash_bytes,
-		ct_bytes: next_ct_bytes
+		ts: now, cpu: router.cpu_raw, sb_ver: router.sb_ver,
+		clash_bytes: next_clash_bytes, ct_bytes: next_ct_bytes
 	});
 
 	let history = read_json_file(HIST_FILE, []);
@@ -908,14 +992,11 @@ function build_snapshot() {
 	return {
 		ts: now,
 		router,
-		clash_api: {
-			enabled: clash_cfg.enabled,
-			reachable: clash_ok,
-			hot_switch: clash_cfg.hot_switch
-		},
+		clash_api: { enabled: clash_cfg.enabled, reachable: clash_ok, hot_switch: clash_cfg.hot_switch },
 		homeproxy: {
 			routing_mode: hp_meta.routing_mode,
 			proxy_mode: hp_meta.proxy_mode,
+			active_scene: hp_meta.active_scene,
 			main_node: hp_meta.main_node,
 			main_node_label: hp_meta.main_node_label,
 			default_outbound: hp_meta.default_outbound,
@@ -936,14 +1017,12 @@ function build_snapshot() {
 			direct_conns: length(ct_flows),
 			total_conns: length(clash_conns) + length(ct_flows)
 		},
+		usage: usage_summary,
 		selectors,
 		devices,
 		lanes,
 		outbounds,
-		edges: {
-			dev_to_lane: values(edge_d2l),
-			lane_to_out: values(edge_l2o)
-		},
+		edges: { dev_to_lane: values(edge_d2l), lane_to_out: values(edge_l2o) },
 		history
 	};
 }
@@ -973,26 +1052,16 @@ function get_connections_list(args) {
 				continue;
 
 			push(result, {
-				id: c.id,
-				source: 'clash',
-				src_ip: sip,
-				src_port: md.sourcePort || '',
-				host,
-				dst_ip: md.destinationIP || '',
-				dst_port: md.destinationPort || '',
-				network: md.network || 'tcp',
-				outbound: out_tag,
+				id: c.id, source: 'clash', src_ip: sip, src_port: md.sourcePort || '',
+				host, dst_ip: md.destinationIP || '', dst_port: md.destinationPort || '',
+				network: md.network || 'tcp', outbound: out_tag,
 				outbound_label: resolve_outbound_label(out_tag, hp_meta.routing_nodes, hp_meta.nodes),
-				chains,
-				rule,
-				upload: +(c.upload || 0),
-				download: +(c.download || 0),
-				start: c.start || ''
+				chains, rule,
+				upload: +(c.upload || 0), download: +(c.download || 0), start: c.start || ''
 			});
 		}
 	}
 
-	/* Optionally append conntrack direct flows when space remains */
 	if (length(result) < limit && (!filter_out || filter_out === 'direct-out' || filter_out === 'tailscale0')) {
 		const router = get_router_info(null);
 		const cts = parse_conntrack(router.lan_ip, router.gw_ip);
@@ -1004,31 +1073,18 @@ function get_connections_list(args) {
 			if (search && index(lc(`${f.src} ${f.dst} ${f.proto} ${out_tag}`), search) === -1)
 				continue;
 			push(result, {
-				id: f.id,
-				source: 'conntrack',
-				src_ip: f.src,
-				src_port: '' + f.sport,
-				host: f.dst,
-				dst_ip: f.dst,
-				dst_port: '' + f.dport,
-				network: f.proto,
-				outbound: out_tag,
+				id: f.id, source: 'conntrack', src_ip: f.src, src_port: '' + f.sport,
+				host: f.dst, dst_ip: f.dst, dst_port: '' + f.dport,
+				network: f.proto, outbound: out_tag,
 				outbound_label: f.is_tailscale ? 'Tailscale 组网' : '直连绕行',
-				chains: [out_tag],
-				rule: f.is_tailscale ? 'tailscale0' : 'nft-bypass',
-				upload: f.tx_bytes,
-				download: f.rx_bytes,
-				start: ''
+				chains: [out_tag], rule: f.is_tailscale ? 'tailscale0' : 'nft-bypass',
+				upload: f.tx_bytes, download: f.rx_bytes, start: ''
 			});
 		}
 	}
 
 	sort(result, (a, b) => (b.download + b.upload) - (a.download + a.upload));
-	return {
-		clash_reachable: !!conn_res.ok,
-		total: length(result),
-		connections: slice(result, 0, limit)
-	};
+	return { clash_reachable: !!conn_res.ok, total: length(result), connections: slice(result, 0, limit) };
 }
 
 function update_menu_position(pos) {
@@ -1036,26 +1092,14 @@ function update_menu_position(pos) {
 	const dash_entry = {
 		title: 'Dashboard',
 		order: (pos === 'homeproxy_sub') ? 25 : 5,
-		action: {
-			type: 'view',
-			path: 'homeproxy/dashboard'
-		},
-		depends: {
-			acl: ['luci-app-homeproxy-dashboard'],
-			uci: { homeproxy: true }
-		}
+		action: { type: 'view', path: 'homeproxy/dashboard' },
+		depends: { acl: ['luci-app-homeproxy-dashboard'], uci: { homeproxy: true } }
 	};
 	const status_entry = {
 		title: 'HomeProxy Dashboard',
 		order: 5,
-		action: {
-			type: 'view',
-			path: 'homeproxy/dashboard'
-		},
-		depends: {
-			acl: ['luci-app-homeproxy-dashboard'],
-			uci: { homeproxy: true }
-		}
+		action: { type: 'view', path: 'homeproxy/dashboard' },
+		depends: { acl: ['luci-app-homeproxy-dashboard'], uci: { homeproxy: true } }
 	};
 
 	if (pos === 'status') {
@@ -1071,20 +1115,96 @@ function update_menu_position(pos) {
 	system('rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/ 2>/dev/null');
 }
 
-function arr_remove(arr, val) {
-	return filter(arr || [], (x) => x !== val);
+function domain_matches(host, domains, suffixes) {
+	const h = lc(trim(host || ''));
+	if (!h) return false;
+	for (let d in (domains || [])) {
+		if (h === lc(d)) return `domain: ${d}`;
+	}
+	for (let s in (suffixes || [])) {
+		const ls = lc(replace(s, /^\./, ''));
+		if (h === ls || substr(h, -(length(ls) + 1)) === `.${ls}`)
+			return `domain_suffix: ${s}`;
+	}
+	return false;
 }
 
-function arr_add_unique(arr, val) {
-	const list = filter(arr || [], (x) => x && x !== val);
-	push(list, val);
-	return list;
+function ip_matches(ip, cidrs) {
+	if (!ip || !cidrs || length(cidrs) === 0) return false;
+	for (let c in cidrs) {
+		if (replace(c, /\/32$/, '') === ip) return `source_ip: ${c}`;
+	}
+	return false;
+}
+
+function reorder_routing_rule(rule_id, dir) {
+	const u = cursor();
+	const all_secs = [];
+	const rule_positions = [];
+	let idx = 0;
+	u.foreach('homeproxy', null, (c) => {
+		const nm = c['.name'];
+		push(all_secs, nm);
+		if (c['.type'] === 'routing_rule')
+			push(rule_positions, { id: nm, pos: idx });
+		idx++;
+	});
+	let r_i = -1;
+	for (let i = 0; i < length(rule_positions); i++) {
+		if (rule_positions[i].id === rule_id) { r_i = i; break; }
+	}
+	if (r_i < 0) return false;
+	let target_pos = -1;
+	if (dir === 'up' && r_i > 0) target_pos = rule_positions[r_i - 1].pos;
+	else if (dir === 'down' && r_i < length(rule_positions) - 1) target_pos = rule_positions[r_i + 1].pos;
+	if (target_pos < 0) return false;
+	system(`uci reorder homeproxy.${shellquote(rule_id)}=${target_pos} && uci commit homeproxy`);
+	return true;
+}
+
+function place_rule_before_cn(rule_id) {
+	const u = cursor();
+	let idx = 0, r7_pos = -1;
+	u.foreach('homeproxy', null, (c) => {
+		if (c['.name'] === 'r7_cn' && r7_pos < 0) r7_pos = idx;
+		idx++;
+	});
+	if (r7_pos >= 0) {
+		system(`uci reorder homeproxy.${shellquote(rule_id)}=${r7_pos} && uci commit homeproxy`);
+	}
 }
 
 const methods = {
 	get_snapshot: {
 		call: function() {
 			return build_snapshot();
+		}
+	},
+
+	get_usage: {
+		call: function() {
+			return format_usage_summary(load_usage_store());
+		}
+	},
+
+	reset_usage: {
+		args: { scope: 'scope' },
+		call: function(req) {
+			const scope = req.args?.scope || 'day';
+			const store = load_usage_store();
+			const dk = date_keys();
+			if (scope === 'all') {
+				store.days = {};
+				store.months = {};
+			} else if (scope === 'month') {
+				delete store.months[dk.month];
+			} else {
+				delete store.days[dk.day];
+			}
+			store.last_flush = time();
+			write_json_file(USAGE_TMP, store);
+			write_json_file(USAGE_PERSIST, store);
+			return { ok: true, usage: format_usage_summary(store) };
 		}
 	},
 
@@ -1112,41 +1232,149 @@ const methods = {
 			const hp_meta = load_homeproxy_meta(u);
 			const clash_cfg = get_clash_cfg(u);
 			const prox_res = clash_request(clash_cfg, 'GET', '/proxies', null, 2);
+			const clash_proxies = (prox_res.ok && type(prox_res.data?.proxies) === 'object') ? prox_res.data.proxies : {};
 			const selectors = {};
-			if (prox_res.ok && type(prox_res.data?.proxies) === 'object') {
-				for (let k in prox_res.data.proxies) {
-					const p = prox_res.data.proxies[k];
-					if (p && (p.type === 'Selector' || p.type === 'URLTest')) {
-						selectors[k] = {
-							tag: k,
-							label: resolve_outbound_label(k, hp_meta.routing_nodes, hp_meta.nodes),
-							type: p.type,
-							now: p.now || '',
-							now_label: resolve_outbound_label(p.now || '', hp_meta.routing_nodes, hp_meta.nodes),
-							all: map(p.all || [], (t) => ({
-								tag: t,
-								label: resolve_outbound_label(t, hp_meta.routing_nodes, hp_meta.nodes),
-								type: prox_res.data.proxies[t]?.type || '',
-								delay_ms: (prox_res.data.proxies[t]?.history && length(prox_res.data.proxies[t].history) > 0)
-									? prox_res.data.proxies[t].history[length(prox_res.data.proxies[t].history) - 1]?.delay
-									: null
-							}))
-						};
-					}
+
+			for (let k in clash_proxies) {
+				const p = clash_proxies[k];
+				if (p && (p.type === 'Selector' || p.type === 'URLTest')) {
+					selectors[k] = {
+						tag: k,
+						label: resolve_outbound_label(k, hp_meta.routing_nodes, hp_meta.nodes),
+						type: p.type,
+						now: p.now || '',
+						now_label: resolve_outbound_label(p.now || '', hp_meta.routing_nodes, hp_meta.nodes),
+						all: map(p.all || [], (t) => ({
+							tag: t,
+							label: resolve_outbound_label(t, hp_meta.routing_nodes, hp_meta.nodes),
+							type: clash_proxies[t]?.type || '',
+							delay_ms: proxy_last_delay(clash_proxies[t])
+						}))
+					};
 				}
 			}
+
+			/* Enrich routing_nodes with live urltest active_now and member delays */
+			const enriched_groups = map(hp_meta.routing_nodes_list, (rn) => {
+				const p = clash_proxies[rn.tag] || clash_proxies[`${rn.tag}-raw`] || null;
+				const active_now = p?.now || null;
+				const active_now_label = active_now ? resolve_outbound_label(active_now, hp_meta.routing_nodes, hp_meta.nodes) : null;
+				const active_delay_ms = active_now ? proxy_last_delay(clash_proxies[active_now]) : proxy_last_delay(p);
+				const members = map(rn.urltest_nodes || [], (nid) => {
+					const nd = hp_meta.nodes[nid];
+					const ctag = `cfg-${nid}-out`;
+					const htag = `hp-node-${nid}`;
+					const cp = clash_proxies[ctag] || clash_proxies[htag] || null;
+					return {
+						id: nid,
+						tag: clash_proxies[ctag] ? ctag : htag,
+						label: nd?.label || nid,
+						type: nd?.type || '',
+						delay_ms: proxy_last_delay(cp)
+					};
+				});
+				return {
+					...rn,
+					active_now,
+					active_now_label,
+					active_delay_ms,
+					members
+				};
+			});
+
 			return {
 				routing_mode: hp_meta.routing_mode,
 				proxy_mode: hp_meta.proxy_mode,
+				active_scene: hp_meta.active_scene,
 				main_node: hp_meta.main_node,
 				default_outbound: hp_meta.default_outbound,
 				control: hp_meta.control,
 				nodes: hp_meta.nodes_list,
-				routing_nodes: hp_meta.routing_nodes_list,
+				routing_nodes: enriched_groups,
 				routing_rules: hp_meta.routing_rules,
 				rulesets: hp_meta.rulesets,
 				selectors,
 				clash_reachable: !!prox_res.ok
+			};
+		}
+	},
+
+	diagnose_route: {
+		args: { domain: 'domain', ip: 'ip' },
+		call: function(req) {
+			const domain = trim(lc(req.args?.domain || ''));
+			const ip = trim(req.args?.ip || '');
+			const u = cursor();
+			const hp_meta = load_homeproxy_meta(u);
+			const clash_cfg = get_clash_cfg(u);
+			const prox_res = clash_request(clash_cfg, 'GET', '/proxies', null, 2);
+			const clash_proxies = (prox_res.ok && type(prox_res.data?.proxies) === 'object') ? prox_res.data.proxies : {};
+
+			function resolve_final_node(out_id) {
+				if (!out_id || out_id === 'direct-out') return { outbound: 'direct-out', label: '直连 Direct', leaf: 'Direct', delay_ms: null };
+				if (out_id === 'block-out') return { outbound: 'block-out', label: '阻断 Block', leaf: 'Block', delay_ms: null };
+				const rn = hp_meta.routing_nodes[out_id];
+				const tag = rn ? rn.tag : out_id;
+				const p = clash_proxies[tag] || clash_proxies[`${tag}-raw`] || clash_proxies['main-out'] || null;
+				let leaf_tag = p?.now || tag;
+				let guard = 0;
+				while (clash_proxies[leaf_tag]?.now && guard < 4) {
+					leaf_tag = clash_proxies[leaf_tag].now;
+					guard++;
+				}
+				return {
+					outbound: out_id,
+					label: resolve_outbound_label(out_id, hp_meta.routing_nodes, hp_meta.nodes),
+					group_type: p?.type || (rn?.node === 'urltest' ? 'URLTest' : 'Node'),
+					leaf_tag,
+					leaf_label: resolve_outbound_label(leaf_tag, hp_meta.routing_nodes, hp_meta.nodes),
+					delay_ms: proxy_last_delay(clash_proxies[leaf_tag])
+				};
+			}
+
+			/* Non-custom modes */
+			if (hp_meta.routing_mode !== 'custom') {
+				const ctrl = hp_meta.control;
+				if (ip && ctrl.lan_proxy_mode === 'except_listed' && index(ctrl.lan_direct_ips, ip) !== -1) {
+					return { ok: true, mode: hp_meta.routing_mode, matched_rule: 'LAN 强制直连列表', match_reason: `source_ip: ${ip}`, chain: resolve_final_node('direct-out') };
+				}
+				if (ctrl.lan_proxy_mode === 'listed_only' && (!ip || index(ctrl.lan_proxy_ips, ip) === -1)) {
+					return { ok: true, mode: hp_meta.routing_mode, matched_rule: '全员直连 / 未在代理列表', match_reason: 'lan_proxy_mode=listed_only', chain: resolve_final_node('direct-out') };
+				}
+				return { ok: true, mode: hp_meta.routing_mode, matched_rule: `默认模式 (${hp_meta.routing_mode})`, match_reason: domain || ip || 'default', chain: resolve_final_node('main-out') };
+			}
+
+			/* Custom mode: evaluate rules in exact priority order */
+			for (let r in hp_meta.routing_rules) {
+				if (!r.enabled) continue;
+				const has_ip_cond = length(r.source_ip_cidr) > 0;
+				const has_dom_cond = (length(r.domain) > 0 || length(r.domain_suffix) > 0);
+				if (!has_ip_cond && !has_dom_cond) continue;
+
+				const ip_hit = has_ip_cond ? ip_matches(ip, r.source_ip_cidr) : true;
+				const dom_hit = has_dom_cond ? domain_matches(domain, r.domain, r.domain_suffix) : true;
+
+				if (ip_hit && dom_hit) {
+					const reasons = [];
+					if (type(ip_hit) === 'string') push(reasons, ip_hit);
+					if (type(dom_hit) === 'string') push(reasons, dom_hit);
+					return {
+						ok: true,
+						mode: 'custom',
+						matched_rule: `#${r.order} ${r.label}`,
+						rule_id: r.id,
+						match_reason: join(' + ', reasons),
+						chain: resolve_final_node(r.outbound)
+					};
+				}
+			}
+
+			return {
+				ok: true,
+				mode: 'custom',
+				matched_rule: '未命中显式域名/IP规则 → 默认兜底出站',
+				match_reason: 'default_outbound（若命中远程规则集如 CN/AI/YouTube 将由 sing-box 优先拦截）',
+				chain: resolve_final_node(hp_meta.default_outbound)
 			};
 		}
 	},
@@ -1162,10 +1390,8 @@ const methods = {
 				return { ok: false, error: 'missing_group_or_target' };
 
 			const res = clash_request(cfg, 'PUT', `/proxies/${url_encode(group)}`, { name: target }, 2);
-			if (!res.ok)
-				return res;
+			if (!res.ok) return res;
 
-			/* Optionally persist to UCI without restarting sing-box */
 			let persisted = false;
 			if (req.args?.persist !== false && group === 'main-out') {
 				const m = match(target, /^hp-node-(.+)$/);
@@ -1188,7 +1414,7 @@ const methods = {
 			if (req.args?.tag) push(list, sanitize_id(req.args.tag));
 			if (type(req.args?.tags) === 'array') {
 				for (let t in req.args.tags) {
-					if (length(list) >= 20) break;
+					if (length(list) >= 24) break;
 					const st = sanitize_id(t);
 					if (st && index(list, st) === -1) push(list, st);
 				}
@@ -1208,6 +1434,60 @@ const methods = {
 		}
 	},
 
+	update_subscriptions: {
+		call: function() {
+			if (!access('/etc/homeproxy/scripts/update_subscriptions.uc'))
+				return { ok: false, error: 'update_subscriptions_script_not_found' };
+			const u1 = cursor();
+			let before = 0;
+			u1.foreach('homeproxy', 'node', () => { before++; });
+			const out = run_cmd('ucode -S /etc/homeproxy/scripts/update_subscriptions.uc 2>&1');
+			const u2 = cursor();
+			let after = 0;
+			u2.foreach('homeproxy', 'node', () => { after++; });
+			system('/etc/init.d/homeproxy reload >/dev/null 2>&1 || /etc/init.d/homeproxy restart >/dev/null 2>&1');
+			return { ok: true, before, after, output: substr(trim(out), 0, 500) };
+		}
+	},
+
+	apply_scene: {
+		args: { scene: 'scene' },
+		call: function(req) {
+			const scene = sanitize_id(req.args?.scene || '');
+			if (index(['daily', 'media', 'direct', 'dmit_emergency'], scene) === -1)
+				return { ok: false, error: 'unknown_scene' };
+
+			system(`cp -p /etc/config/homeproxy ${shellquote(HP_BAK)} 2>/dev/null`);
+			const u = cursor();
+
+			if (scene === 'daily') {
+				u.set('homeproxy', 'config', 'routing_mode', 'custom');
+				u.set('homeproxy', 'control', 'lan_proxy_mode', 'disabled');
+			} else if (scene === 'media') {
+				u.set('homeproxy', 'config', 'routing_mode', 'custom');
+				u.set('homeproxy', 'control', 'lan_proxy_mode', 'disabled');
+				if (u.get('homeproxy', 'r_emby_lite') === 'routing_rule')
+					u.set('homeproxy', 'r_emby_lite', 'enabled', '1');
+				if (u.get('homeproxy', 'g_emby_lite') === 'routing_node')
+					u.set('homeproxy', 'g_emby_lite', 'enabled', '1');
+			} else if (scene === 'direct') {
+				u.set('homeproxy', 'config', 'routing_mode', 'gfwlist');
+				u.set('homeproxy', 'control', 'lan_proxy_mode', 'listed_only');
+				u.delete('homeproxy', 'control', 'lan_proxy_ipv4_ips');
+			} else if (scene === 'dmit_emergency') {
+				u.set('homeproxy', 'config', 'routing_mode', 'global');
+				u.set('homeproxy', 'control', 'lan_proxy_mode', 'disabled');
+				if (u.get('homeproxy', 'self_dmit_eb') === 'node') {
+					u.set('homeproxy', 'config', 'main_node', 'self_dmit_eb');
+				}
+			}
+
+			u.commit('homeproxy');
+			const rc = system('/etc/init.d/homeproxy restart >/dev/null 2>&1');
+			return { ok: rc === 0, scene };
+		}
+	},
+
 	apply_orchestration: {
 		args: { changes: {} },
 		call: function(req) {
@@ -1215,19 +1495,18 @@ const methods = {
 			if (type(ch) !== 'object')
 				return { ok: false, error: 'invalid_changes' };
 
-			/* Safety backup before mutation */
 			system(`cp -p /etc/config/homeproxy ${shellquote(HP_BAK)} 2>/dev/null`);
 
 			const u = cursor();
 			let need_reload = false;
+			const created_rules = [];
+			const move_ops = [];
 
-			/* 1. Routing mode */
 			if (ch.routing_mode && index(['gfwlist', 'bypass_mainland_china', 'custom', 'global'], ch.routing_mode) !== -1) {
 				u.set('homeproxy', 'config', 'routing_mode', ch.routing_mode);
 				need_reload = true;
 			}
 
-			/* 2. Main node */
 			if (ch.main_node) {
 				const mn = sanitize_id(ch.main_node);
 				if (mn === 'urltest' || u.get('homeproxy', mn) === 'node') {
@@ -1238,7 +1517,6 @@ const methods = {
 
 			const cur_mode = u.get('homeproxy', 'config', 'routing_mode') || 'gfwlist';
 
-			/* 3. Device policies */
 			if (type(ch.device_policies) === 'array' && length(ch.device_policies) > 0) {
 				for (let dp in ch.device_policies) {
 					const ip = dp?.ip || '';
@@ -1263,16 +1541,13 @@ const methods = {
 							u.set('homeproxy', sec_id, 'mode', 'default');
 							u.set('homeproxy', sec_id, 'source_ip_cidr', [ip]);
 							u.set('homeproxy', sec_id, 'outbound', ob);
+							push(created_rules, sec_id);
 						}
 						need_reload = true;
 					} else {
-						/* Non-custom modes: manage homeproxy.control LAN bypass/proxy/gaming lists */
-						let d_ips = u.get('homeproxy', 'control', 'lan_direct_ipv4_ips') || [];
-						let p_ips = u.get('homeproxy', 'control', 'lan_proxy_ipv4_ips') || [];
-						let g_ips = u.get('homeproxy', 'control', 'lan_gaming_mode_ipv4_ips') || [];
-						if (type(d_ips) !== 'array') d_ips = d_ips ? [d_ips] : [];
-						if (type(p_ips) !== 'array') p_ips = p_ips ? [p_ips] : [];
-						if (type(g_ips) !== 'array') g_ips = g_ips ? [g_ips] : [];
+						let d_ips = to_str_array(u.get('homeproxy', 'control', 'lan_direct_ipv4_ips'));
+						let p_ips = to_str_array(u.get('homeproxy', 'control', 'lan_proxy_ipv4_ips'));
+						let g_ips = to_str_array(u.get('homeproxy', 'control', 'lan_gaming_mode_ipv4_ips'));
 
 						d_ips = arr_remove(d_ips, ip);
 						p_ips = arr_remove(p_ips, ip);
@@ -1284,9 +1559,8 @@ const methods = {
 						} else if (action === 'gaming') {
 							g_ips = arr_add_unique(g_ips, ip);
 						} else if (action === 'proxy') {
-							if (u.get('homeproxy', 'control', 'lan_proxy_mode') === 'listed_only') {
+							if (u.get('homeproxy', 'control', 'lan_proxy_mode') === 'listed_only')
 								p_ips = arr_add_unique(p_ips, ip);
-							}
 						}
 
 						if (length(d_ips) > 0) u.set('homeproxy', 'control', 'lan_direct_ipv4_ips', d_ips);
@@ -1303,7 +1577,40 @@ const methods = {
 				}
 			}
 
-			/* 4. Routing rule mutations (custom mode) */
+			/* Group (routing_node / urltest) mutations */
+			if (type(ch.group_ops) === 'array' && length(ch.group_ops) > 0) {
+				for (let gop in ch.group_ops) {
+					const act = gop?.op || '';
+					let gid = sanitize_id(gop?.id || '');
+					if (act === 'create' && !gid)
+						gid = `g_hpd_${time()}`;
+					if (!gid) continue;
+
+					if (act === 'delete' && u.get('homeproxy', gid) === 'routing_node') {
+						u.delete('homeproxy', gid);
+						need_reload = true;
+					} else if (act === 'update' || act === 'create') {
+						u.set('homeproxy', gid, 'routing_node');
+						if (gop.label) u.set('homeproxy', gid, 'label', trim('' + gop.label));
+						if (exists(gop, 'enabled')) u.set('homeproxy', gid, 'enabled', gop.enabled ? '1' : '0');
+						else if (act === 'create') u.set('homeproxy', gid, 'enabled', '1');
+						u.set('homeproxy', gid, 'node', sanitize_id(gop.node || 'urltest'));
+						if ((gop.node || 'urltest') === 'urltest') {
+							if (gop.urltest_url) u.set('homeproxy', gid, 'urltest_url', trim('' + gop.urltest_url));
+							if (gop.urltest_interval) u.set('homeproxy', gid, 'urltest_interval', '' + (+gop.urltest_interval || 300));
+							if (gop.urltest_tolerance) u.set('homeproxy', gid, 'urltest_tolerance', '' + (+gop.urltest_tolerance || 100));
+							if (type(gop.urltest_nodes) === 'array' && length(gop.urltest_nodes) > 0) {
+								const clean_nodes = filter(map(gop.urltest_nodes, sanitize_id), (x) => length(x) > 0);
+								if (length(clean_nodes) > 0)
+									u.set('homeproxy', gid, 'urltest_nodes', clean_nodes);
+							}
+						}
+						need_reload = true;
+					}
+				}
+			}
+
+			/* Routing rule mutations */
 			if (type(ch.rule_ops) === 'array' && length(ch.rule_ops) > 0) {
 				for (let op in ch.rule_ops) {
 					const act = op?.op || '';
@@ -1314,20 +1621,42 @@ const methods = {
 					} else if (act === 'set_outbound' && id && u.get('homeproxy', id) === 'routing_rule') {
 						u.set('homeproxy', id, 'outbound', sanitize_id(op.outbound || 'direct-out'));
 						need_reload = true;
+					} else if (act === 'move' && id && u.get('homeproxy', id) === 'routing_rule') {
+						push(move_ops, { id, dir: (op.dir === 'down') ? 'down' : 'up' });
+						need_reload = true;
 					} else if (act === 'delete' && id && u.get('homeproxy', id) === 'routing_rule') {
 						u.delete('homeproxy', id);
 						need_reload = true;
-					} else if (act === 'create') {
-						const new_id = `hpd_rule_${time()}_${int(math_round(math_rand() * 999))}`;
-						u.set('homeproxy', new_id, 'routing_rule');
-						u.set('homeproxy', new_id, 'label', op.label || 'Custom Rule');
-						u.set('homeproxy', new_id, 'enabled', '1');
-						u.set('homeproxy', new_id, 'mode', 'default');
-						u.set('homeproxy', new_id, 'outbound', sanitize_id(op.outbound || 'direct-out'));
-						if (type(op.domain_suffix) === 'array' && length(op.domain_suffix) > 0)
-							u.set('homeproxy', new_id, 'domain_suffix', op.domain_suffix);
-						if (type(op.source_ip_cidr) === 'array' && length(op.source_ip_cidr) > 0)
-							u.set('homeproxy', new_id, 'source_ip_cidr', op.source_ip_cidr);
+					} else if ((act === 'update' && id && u.get('homeproxy', id) === 'routing_rule') || act === 'create') {
+						const rid = (act === 'update') ? id : `hpd_rule_${time()}_${int(math_round(math_rand() * 999))}`;
+						u.set('homeproxy', rid, 'routing_rule');
+						if (op.label) u.set('homeproxy', rid, 'label', trim('' + op.label));
+						if (exists(op, 'enabled')) u.set('homeproxy', rid, 'enabled', op.enabled ? '1' : '0');
+						else if (act === 'create') u.set('homeproxy', rid, 'enabled', '1');
+						u.set('homeproxy', rid, 'mode', 'default');
+						if (op.outbound) u.set('homeproxy', rid, 'outbound', sanitize_id(op.outbound));
+
+						if (exists(op, 'domain_suffix')) {
+							const ds = to_str_array(op.domain_suffix);
+							if (length(ds) > 0) u.set('homeproxy', rid, 'domain_suffix', ds);
+							else u.delete('homeproxy', rid, 'domain_suffix');
+						}
+						if (exists(op, 'domain')) {
+							const dm = to_str_array(op.domain);
+							if (length(dm) > 0) u.set('homeproxy', rid, 'domain', dm);
+							else u.delete('homeproxy', rid, 'domain');
+						}
+						if (exists(op, 'source_ip_cidr')) {
+							const si = to_str_array(op.source_ip_cidr);
+							if (length(si) > 0) u.set('homeproxy', rid, 'source_ip_cidr', si);
+							else u.delete('homeproxy', rid, 'source_ip_cidr');
+						}
+						if (exists(op, 'rule_set')) {
+							const rs = to_str_array(op.rule_set);
+							if (length(rs) > 0) u.set('homeproxy', rid, 'rule_set', rs);
+							else u.delete('homeproxy', rid, 'rule_set');
+						}
+						if (act === 'create') push(created_rules, rid);
 						need_reload = true;
 					}
 				}
@@ -1335,11 +1664,14 @@ const methods = {
 
 			if (need_reload) {
 				u.commit('homeproxy');
-				/* Validate generated config before restarting if possible */
+				for (let rid in created_rules)
+					place_rule_before_cn(rid);
+				for (let mop in move_ops)
+					reorder_routing_rule(mop.id, mop.dir);
+
 				const rc = system('/etc/init.d/homeproxy reload >/dev/null 2>&1');
-				if (rc !== 0) {
+				if (rc !== 0)
 					system('/etc/init.d/homeproxy restart >/dev/null 2>&1');
-				}
 			}
 			return { ok: true, reloaded: need_reload };
 		}
@@ -1353,11 +1685,8 @@ const methods = {
 			u.foreach('hp_dashboard', 'device', (sec) => {
 				push(devices, {
 					section: sec['.name'],
-					mac: sec.mac || '',
-					ip: sec.ip || '',
-					alias: sec.alias || '',
-					icon: sec.icon || 'desktop',
-					note: sec.note || ''
+					mac: sec.mac || '', ip: sec.ip || '',
+					alias: sec.alias || '', icon: sec.icon || 'desktop', note: sec.note || ''
 				});
 			});
 			return {
@@ -1370,13 +1699,11 @@ const methods = {
 					flow_particles: (u.get('hp_dashboard', 'ui', 'flow_particles') || '1') === '1',
 					menu_position: u.get('hp_dashboard', 'ui', 'menu_position') || 'homeproxy_first',
 					show_idle_devices: (u.get('hp_dashboard', 'ui', 'show_idle_devices') || '0') === '1',
-					visible_sections: u.get('hp_dashboard', 'ui', 'visible_sections') || 'kpi,topology,charts,workspace'
+					visible_sections: u.get('hp_dashboard', 'ui', 'visible_sections') || 'kpi,topology,usage,charts,workspace'
 				},
 				clash: {
-					enabled: clash.enabled,
-					port: clash.port,
-					hot_switch: clash.hot_switch,
-					test_url: clash.test_url
+					enabled: clash.enabled, port: clash.port,
+					hot_switch: clash.hot_switch, test_url: clash.test_url
 				},
 				devices
 			};
@@ -1426,9 +1753,7 @@ const methods = {
 						clash_changed = true;
 					}
 				}
-				if (cl.test_url) {
-					u.set('hp_dashboard', 'clash', 'test_url', '' + cl.test_url);
-				}
+				if (cl.test_url) u.set('hp_dashboard', 'clash', 'test_url', '' + cl.test_url);
 			}
 
 			if (type(req.args?.device_alias) === 'object' && (req.args.device_alias.ip || req.args.device_alias.mac)) {
@@ -1444,14 +1769,12 @@ const methods = {
 
 			u.commit('hp_dashboard');
 
-			if (menu_changed) {
+			if (menu_changed)
 				update_menu_position(u.get('hp_dashboard', 'ui', 'menu_position'));
-			}
 			if (clash_changed) {
 				const enabled = u.get('hp_dashboard', 'clash', 'enabled') === '1';
-				if (access('/etc/homeproxy/scripts/enable_clash_api.sh')) {
+				if (access('/etc/homeproxy/scripts/enable_clash_api.sh'))
 					system(`/etc/homeproxy/scripts/enable_clash_api.sh ${enabled ? '--enable' : '--disable'} >/dev/null 2>&1`);
-				}
 				system('/etc/init.d/homeproxy reload >/dev/null 2>&1 || /etc/init.d/homeproxy restart >/dev/null 2>&1');
 			}
 

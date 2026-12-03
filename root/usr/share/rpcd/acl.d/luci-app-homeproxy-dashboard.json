@@ -8,7 +8,9 @@
 					"get_connections",
 					"get_orchestration",
 					"get_settings",
-					"test_delay"
+					"get_usage",
+					"test_delay",
+					"diagnose_route"
 				],
 				"system": [
 					"board",
@@ -26,8 +28,10 @@
 					"close_connection",
 					"hot_switch",
 					"apply_orchestration",
-					"save_settings",
-					"toggle_clash_api"
+					"apply_scene",
+					"update_subscriptions",
+					"reset_usage",
+					"save_settings"
 				]
 			},
 			"uci": [

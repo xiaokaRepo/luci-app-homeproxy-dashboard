@@ -15,7 +15,7 @@
 			flow_particles: true,
 			menu_position: 'homeproxy_first',
 			show_idle_devices: false,
-			visible_sections: 'kpi,topology,charts,workspace'
+			visible_sections: 'kpi,topology,usage,charts,workspace'
 		},
 		clash: {
 			enabled: true,
@@ -40,11 +40,43 @@
 	];
 
 	var routingNodes = [
-		{ id: 'rn_main', label: '主力节点组 (Main)', enabled: true, node: 'self_dmit_eb' },
-		{ id: 'rn_media', label: '流媒体专用 (Tokyo)', enabled: true, node: 'jp_tokyo_hy2' },
-		{ id: 'rn_ai', label: 'AI / 开发专线 (US)', enabled: true, node: 'us_sjc_vless' },
-		{ id: 'rn_hk', label: '低延迟港线 (HK)', enabled: true, node: 'hk_bgp_vless' }
+		{ id: 'rn_main', label: '主力节点组 (Main)', enabled: true, node: 'urltest', active_now_label: 'HongKong BGP · VLESS', active_delay_ms: 34, urltest_interval: 300, urltest_tolerance: 80, urltest_nodes: ['hk_bgp_vless', 'jp_tokyo_hy2', 'self_dmit_eb'], members: [{ id: 'hk_bgp_vless', tag: 'hp-node-hk_bgp_vless', label: 'HongKong BGP · VLESS', delay_ms: 34 }, { id: 'self_dmit_eb', tag: 'hp-node-self_dmit_eb', label: 'DMIT LAX Pro · VLESS', delay_ms: 138 }] },
+		{ id: 'g_emby_lite', label: '🎬 Emby优选 (Top9+DMIT兜底)', enabled: true, node: 'urltest', active_now_label: 'Singapore Direct · Hy2', active_delay_ms: 68, urltest_interval: 600, urltest_tolerance: 150, urltest_nodes: ['sg_direct_hy2', 'jp_tokyo_hy2', 'self_dmit_eb'], members: [{ id: 'sg_direct_hy2', tag: 'hp-node-sg_direct_hy2', label: 'Singapore Direct · Hy2', delay_ms: 68 }, { id: 'self_dmit_eb', tag: 'hp-node-self_dmit_eb', label: 'DMIT LAX Pro · VLESS', delay_ms: 138 }] },
+		{ id: 'rn_ai', label: 'AI / 开发专线 (US)', enabled: true, node: 'self_dmit_eb', active_now_label: 'DMIT LAX Pro · VLESS', active_delay_ms: 138, urltest_nodes: [], members: [] },
+		{ id: 'rn_hk', label: '低延迟港线 (HK)', enabled: true, node: 'hk_bgp_vless', active_now_label: 'HongKong BGP · VLESS', active_delay_ms: 34, urltest_nodes: [], members: [] }
 	];
+
+	var mockUsage = {
+		day_key: '2026-12-03',
+		month_key: '2026-12',
+		today: {
+			total_rx: 4820000000, total_tx: 640000000, total: 5460000000,
+			dmit_rx: 412000000, dmit_tx: 86000000, dmit_total: 498000000,
+			outbounds: [
+				{ tag: 'direct-out', label: '直连 Direct', kind: 'direct', rx: 2810000000, tx: 340000000, total: 3150000000 },
+				{ tag: 'hp-node-sg_direct_hy2', label: 'Singapore Direct · Hy2', kind: 'proxy', rx: 1480000000, tx: 190000000, total: 1670000000 },
+				{ tag: 'hp-node-self_dmit_eb', label: 'DMIT LAX Pro · VLESS', kind: 'proxy', rx: 412000000, tx: 86000000, total: 498000000 }
+			],
+			devices: [
+				{ ip: '192.168.5.64', name: '客厅 Apple TV', rx: 2240000000, tx: 82000000, total: 2322000000 },
+				{ ip: '192.168.5.111', name: 'MacBook Pro M4', rx: 1410000000, tx: 310000000, total: 1720000000 },
+				{ ip: '192.168.5.101', name: 'Synology NAS', rx: 890000000, tx: 210000000, total: 1100000000 }
+			]
+		},
+		month: {
+			total_rx: 42800000000, total_tx: 5200000000, total: 48000000000,
+			dmit_rx: 3820000000, dmit_tx: 620000000, dmit_total: 4440000000,
+			outbounds: [
+				{ tag: 'direct-out', label: '直连 Direct', kind: 'direct', rx: 26200000000, tx: 3100000000, total: 29300000000 },
+				{ tag: 'hp-node-sg_direct_hy2', label: 'Singapore Direct · Hy2', kind: 'proxy', rx: 12100000000, tx: 1400000000, total: 13500000000 },
+				{ tag: 'hp-node-self_dmit_eb', label: 'DMIT LAX Pro · VLESS', kind: 'proxy', rx: 3820000000, tx: 620000000, total: 4440000000 }
+			],
+			devices: [
+				{ ip: '192.168.5.64', name: '客厅 Apple TV', rx: 19400000000, tx: 620000000, total: 20020000000 },
+				{ ip: '192.168.5.111', name: 'MacBook Pro M4', rx: 12400000000, tx: 2800000000, total: 15200000000 }
+			]
+		}
+	};
 
 	var routingRules = [
 		{ id: 'r_ai', label: 'OpenAI / Claude / Gemini', enabled: true, outbound: 'rn_ai', outbound_label: 'AI / 开发专线 (US)', domain_suffix: ['openai.com', 'anthropic.com', 'google.dev'], source_ip_cidr: [], rule_set: ['geosite-ai'], managed: false },
@@ -189,11 +221,12 @@
 			},
 			clash_api: { enabled: settings.clash.enabled, reachable: settings.clash.enabled, hot_switch: settings.clash.hot_switch },
 			homeproxy: {
-				routing_mode: routingMode, proxy_mode: 'redirect_tproxy',
+				routing_mode: routingMode, proxy_mode: 'redirect_tproxy', active_scene: 'daily',
 				main_node: activeMain.id, main_node_label: activeMain.label,
 				default_outbound: 'rn_main', default_outbound_label: activeMain.label,
 				node_count: nodes.length, rule_count: routingRules.length
 			},
+			usage: mockUsage,
 			kpi: {
 				total_rx_bps: totalRx, total_tx_bps: totalTx,
 				proxy_rx_bps: proxyRx, proxy_tx_bps: proxyTx, direct_rx_bps: directRx,
@@ -221,6 +254,26 @@
 
 	global.__HP_DASH_MOCK__ = {
 		getSnapshot: buildSnapshot,
+		getUsage: function() { return mockUsage; },
+		resetUsage: function() { return { ok: true, usage: mockUsage }; },
+		diagnoseRoute: function(domain, ip) {
+			var hit = routingRules.find(function(r) {
+				return r.enabled && (r.domain_suffix || []).some(function(s) { return domain && domain.indexOf(s) !== -1; });
+			});
+			return {
+				ok: true, mode: routingMode,
+				matched_rule: hit ? hit.label : '默认兜底出站',
+				match_reason: hit ? ('domain_suffix: ' + domain) : (domain || ip || 'default'),
+				chain: { outbound: hit ? hit.outbound : 'rn_main', label: hit ? hit.outbound_label : '主力节点组', leaf_label: 'Singapore Direct · Hy2', delay_ms: 68 }
+			};
+		},
+		updateSubscriptions: function() { return { ok: true, before: nodes.length, after: nodes.length }; },
+		applyScene: function(scene) {
+			if (scene === 'dmit_emergency') routingMode = 'global';
+			else if (scene === 'direct') routingMode = 'gfwlist';
+			else routingMode = 'custom';
+			return { ok: true, scene: scene };
+		},
 		getConnections: function(opts) {
 			opts = opts || {};
 			var q = (opts.search || '').toLowerCase();
